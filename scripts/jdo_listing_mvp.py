@@ -197,8 +197,9 @@ def run_jdo(arguments: list[str]) -> dict[str, Any]:
     environment["JDO_ENV"] = "prod"
     environment["PYTHONUTF8"] = "1"
     environment["PYTHONIOENCODING"] = "utf-8"
-    completed = subprocess.run(
-        [str(executable), *bound_arguments],
+    from listing_eligibility_entry import run_cli
+    completed = run_cli(
+        [str(executable), *bound_arguments], arguments=bound_arguments,
         cwd=ROOT,
         env=environment,
         capture_output=True,
@@ -311,6 +312,10 @@ def get(skill: str, url: str, params: dict[str, Any] | None = None) -> dict[str,
 def verify_configured_store_identity(store_config_path: Path, profile: str) -> dict[str, Any]:
     config = load_json(store_config_path)
     expected = (config.get("stores") or {}).get(profile) or config.get("store") or {}
+    return verify_store_identity(expected, profile)
+
+
+def verify_store_identity(expected: dict[str, Any], profile: str) -> dict[str, Any]:
     expected_profile = str(expected.get("profile") or "").strip().lower()
     active_profile = configure_jdo_profile(profile)
     if expected_profile != active_profile:
@@ -381,23 +386,47 @@ def flatten(components: list[dict[str, Any]], path: str = "root") -> list[dict[s
     return rows
 
 
+def brandless_option(schema: dict[str, Any]) -> bool:
+    from listing_eligibility import brandless_option as allowed
+    return allowed(schema)
+
+
+def reference_output(category_id):
+    return REFERENCE if category_id == CATEGORY_ID else REFERENCE.parent / f'category-{category_id}.reference.json'
+
+
 def refresh_reference(
-    output: Path, category_id: int = CATEGORY_ID, category_name: str = CATEGORY_NAME,
-    brand_category_id: int | None = None,
+    output: Path | None, category_id: int | None = None, category_name: str = "",
+    brand_category_id: int | None = None, *, terms=(),
 ) -> dict[str, Any]:
-    brands = get(
-        "jdo-product-publish",
-        "/rest/sp-seller/v0/vender-brands",
-        {"queryType": 2, "categoryId": brand_category_id or category_id},
-    ).get("data") or []
+    from listing_eligibility_entry import read_budget
+    with read_budget():
+        return _refresh_reference(output, category_id, category_name, brand_category_id, terms)
+
+
+def _refresh_reference(output, category_id, category_name, brand_category_id, terms):
+    from listing_eligibility import authorized_reference
+    from listing_eligibility_entry import brands_for_template, remaining_seconds, reference_inputs
+    category_id, terms = reference_inputs(output, category_id, category_name, terms)
+    if not category_id and not terms:
+        raise JdoError('尚无本商品的末级类目，请传商品事实关键词、已知末级类目 ID 或原任务参考文件')
+    evidence = authorized_reference(get, require_verified_jdo_store(), category_id=category_id, terms=terms,
+                                    brand_category_id=brand_category_id, time_budget_seconds=remaining_seconds())
+    live = evidence['category']
+    category_id = int(live['categoryId'])
+    category_name = live.get('categoryName') or category_name
+    output = output if output is not None else reference_output(category_id)
     schema_response = get(
         "jdo-product-publish",
         "/rest/sp-product/v0/product-schemas",
         {"lastCategoryId": str(category_id), "scene": "pop"},
     )
-    if not schema_response.get("data"):
-        raise JdoError("发品 Schema 返回为空")
-    schema = json.loads(schema_response["data"][0])
+    rows = schema_response.get("data")
+    if not isinstance(rows, list) or len(rows) != 1:
+        raise JdoError("未取得本店末级类目的唯一发布模板")
+    schema = json.loads(rows[0]) if isinstance(rows[0], str) else rows[0]
+    if not isinstance(schema, dict) or not isinstance(schema.get("componentList"), list):
+        raise JdoError("发布模板缺少可核验组件")
 
     zones = get("jdo-product-material", "/rest/sp-product/v0/media-zones").get("data") or []
     image_zone = next((item for item in zones if item.get("zoneType") == 1), None)
@@ -431,7 +460,11 @@ def refresh_reference(
         "generatedAt": datetime.now().astimezone().isoformat(timespec="seconds"),
         "scene": "pop",
         "category": {"id": category_id, "name": category_name},
-        "brands": brands,
+        "brands": brands_for_template(evidence["brands"], schema),
+        "authorizedBrandCount":sum(str(row["brandId"]) != "-1" for row in evidence["brands"]),
+        "thirdCategoryId": evidence['thirdCategoryId'],
+        "shopIdentity": require_verified_jdo_store(),
+        "brandSource": "shop-authorization",
         "schema": schema,
         "componentCatalog": flatten(schema.get("componentList") or []),
         "media": {
@@ -444,8 +477,10 @@ def refresh_reference(
         "saleAttributeTemplates": sale_attributes,
         "warnings": warnings,
     }
+    recheck_verified_jdo_store()
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    from photo_generation import atomic_json
+    atomic_json(output, result)
     return result
 
 
@@ -1198,15 +1233,14 @@ def upload(zone_id: str, category_id: int, path: Path) -> dict[str, Any]:
 
 
 def command_refresh(args: argparse.Namespace) -> int:
-    result = refresh_reference(
-        args.output, args.category_id, args.category_name, args.brand_category_id,
-    )
+    result = refresh_reference(args.output, args.category_id, args.category_name, args.brand_category_id,
+                               terms=getattr(args, 'term', ()))
     print(json.dumps({
         "ok": True,
-        "output": str(args.output),
+        "output": str(args.output or reference_output(result["category"]["id"])),
         "brandCount": len(result["brands"]),
         "requiredComponentCount": sum(item["required"] for item in result["componentCatalog"]),
-        "defaultBrand": {"id": -1, "name": "无品牌"},
+        "brandlessAvailable": brandless_option(result["schema"]),
         "defaultMediaCategory": {
             "id": result["media"]["defaultCategoryId"],
             "name": result["media"]["defaultCategoryName"],
@@ -1347,18 +1381,32 @@ def submit_product_once(body: Path, output: Path) -> dict[str, Any]:
     return response
 
 
+def check_write_brand(category_id, brand_id, *, brand_name=None):
+    from listing_eligibility_entry import check_write_brand as verify
+    return verify(get, require_verified_jdo_store(), recheck_verified_jdo_store, category_id, brand_id,
+                  brand_name=brand_name)
+
+
+def check_publish_body(payload):
+    dto = payload.get('productApplyDTO') or {}
+    components = payload.get('schema', [])
+    if isinstance(components, str):
+        components = json.loads(components)
+    brands = [row.get('value') for row in components if isinstance(row, dict) and row.get('componentCode') == 'WareBrand']
+    if len(brands) != 1 or dto.get('brandId') is not None and str(dto['brandId']) != str(brands[0]):
+        raise JdoError('提交体须包含唯一且一致的实际品牌。')
+    return check_write_brand((dto.get('categoryDTO') or {}).get('lastCategoryId'), brands[0])
+
+
 def command_publish(args: argparse.Namespace) -> int:
     if args.confirm != "PUBLISH_TO_JD":
         raise JdoError("真实发品必须传 --confirm PUBLISH_TO_JD")
-    response = run_jdo_large(
-        url="/rest/sp-product/v0/product-applies",
-        method="POST",
-        body_path=args.body,
-        skill_id="jdo-product-publish",
-        yes=True,
-    )
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(response, ensure_ascii=False, indent=2), encoding="utf-8")
+    import matrix_listing as matrix
+    marker = args.body.with_name(args.body.stem + ".submit-state.json")
+    matrix.publish_guard(load_json(marker) if marker.is_file() else {})
+    payload = load_json(args.body)
+    check_publish_body(payload)
+    response = submit_product_once(args.body, args.output)
     print(json.dumps({"ok": True, "data": response.get("data"), "output": str(args.output)}, ensure_ascii=False, indent=2))
     return 0
 
@@ -1869,9 +1917,11 @@ def main() -> int:
     refresh = commands.add_parser("refresh-reference")
     refresh.add_argument("--profile", required=True)
     refresh.add_argument("--store-config", type=Path, default=STORE_CONFIG)
-    refresh.add_argument("--output", type=Path, default=REFERENCE)
-    refresh.add_argument("--category-id", type=int, default=CATEGORY_ID)
-    refresh.add_argument("--category-name", default=CATEGORY_NAME)
+    refresh.add_argument("--output", type=Path)
+    refresh.add_argument("--category-id", type=int, help="本商品的末级类目 ID")
+    refresh.add_argument("--category-name", default="")
+    refresh.add_argument("--timeout-seconds", type=float, default=45)
+    refresh.add_argument("--term", action="append", default=[], help="按商品事实查询授权类目，可重复")
     refresh.add_argument("--brand-category-id", type=int)
     refresh.set_defaults(handler=command_refresh, requires_jdo=True)
     preflight = commands.add_parser("preflight")
@@ -1942,6 +1992,11 @@ def main() -> int:
     verify_product.set_defaults(handler=command_verify_product, requires_jdo=True)
     args = parser.parse_args()
     try:
+        if args.command == "refresh-reference":
+            from listing_eligibility_entry import read_budget
+            with read_budget(args.timeout_seconds):
+                verify_configured_store_identity(args.store_config, args.profile)
+                return args.handler(args)
         if getattr(args, "requires_jdo", False):
             verify_configured_store_identity(args.store_config, args.profile)
         return args.handler(args)
