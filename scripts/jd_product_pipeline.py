@@ -781,6 +781,7 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
         verification_path = publish_dir / "verification.json"
 
         if not product_id:
+            jingmai.check_write_brand(listing['category']['id'], listing['product']['brandId'])
             upload_result = jingmai.command_upload(SimpleNamespace(
                 input=listing_path,
                 reference=args.reference,

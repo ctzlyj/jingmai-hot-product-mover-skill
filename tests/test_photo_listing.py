@@ -14,6 +14,20 @@ class PhotoListingTests(unittest.TestCase):
  def setUp(self):
   self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup);self.root=Path(self.tmp.name).resolve()/'listing-package';self.root.mkdir()
   self.store={'profile':'pop-test','venderId':1,'shopName':'测试'}
+  self.allow_brandless=True
+  def eligibility_get(skill,path,params):
+   if path.endswith('/vender-categories'):
+    return {'success':True,'data':[
+     {'categoryId':101,'parentCategoryId':0,'categoryName':'测试一级','categoryLevel':1,'leafFlag':False},
+     {'categoryId':102,'parentCategoryId':101,'categoryName':'测试二级','categoryLevel':2,'leafFlag':False},
+     {'categoryId':1,'parentCategoryId':102,'categoryName':'测试收纳架','categoryLevel':3,'leafFlag':True,'selectableFlag':True}]}
+   if path.endswith('/product-schemas'):
+    options=[{'value':'-1','label':'无品牌'}] if self.allow_brandless else []
+    return {'success':True,'data':[{'componentList':[{'componentCode':'WareBrand','optionsValueList':options}]}]}
+   raise AssertionError(path)
+  self.enterContext(patch.object(pl.cli,'get',side_effect=eligibility_get))
+  self.enterContext(patch.object(pl.cli,'require_verified_jdo_store',return_value=self.store))
+  self.enterContext(patch.object(pl.cli,'recheck_verified_jdo_store',return_value=self.store))
   for name in ('photo.png','main.jpg','sku.jpg','detail.jpg'):Image.new('RGB',(800,800),'white').save(self.root/name)
   self.m=initial_manifest(self.store,['photo.png'],'测试收纳架',None);self.m['facts']=facts();self.m['mainImages']=[{'localPath':'main.jpg','role':'white'}];self.m['variants']=[{'key':'one','skuImage':{'localPath':'sku.jpg'}}];valid_detail_set(self.root,self.m)
   atomic_json(self.root/'manifest.json',self.m)
@@ -56,6 +70,13 @@ class PhotoPreparePublishTests(unittest.TestCase):
   with patch.object(pl,'verify_store') as store:
    with self.assertRaises(ValueError):pl.prepare_package(self.root,reference(),confirm='PREPARE_PHOTO_LISTING',digest=d)
    store.assert_not_called()
+ def test_cached_brandless_choice_cannot_upload_without_current_leaf_permission(self):
+  self.allow_brandless=False
+  d=pl.review_package(self.root)['digest'];pl.accept_images(self.root,d,confirm='PHOTOS_REVIEWED')
+  with patch.object(pl,'verify_store'),patch.object(pl.cli,'upload') as upload:
+   with self.assertRaisesRegex(ValueError,'brandless-option-unverified'):
+    pl.prepare_package(self.root,reference(),confirm='PREPARE_PHOTO_LISTING',digest=d)
+   upload.assert_not_called()
  def test_confirmed_prepare_and_publish_are_idempotent(self):
   d=pl.review_package(self.root)['digest'];pl.accept_images(self.root,d,confirm='PHOTOS_REVIEWED')
   calls=[]

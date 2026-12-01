@@ -482,7 +482,7 @@ def next_actions(report: dict[str, Any]) -> list[dict[str, str]]:
 def refresh_category(profile: str, category_id: int, category_name: str, brand_category_id: int | None) -> str:
     import jdo_listing_mvp as cli
 
-    cli.configure_jdo_profile(profile)
+    cli.verify_configured_store_identity(SKILL / 'config' / 'store.local.json', profile)
     output = SKILL / "config" / f"category-{category_id}.reference.json"
     cli.refresh_reference(output, category_id, category_name, brand_category_id)
     return str(output)

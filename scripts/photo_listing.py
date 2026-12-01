@@ -42,7 +42,10 @@ def verify_store(store):
  cli.configure_jdo_profile(store['profile'])
  data=cli.get('jdo-seller-info','/rest/sp-seller/v0/venderinfo',{'scopeSet':'baseInfo'}).get('data') or {}
  if int(data.get('venderId') or 0)!=int(store['venderId']) or (data.get('shopBaseInfo') or {}).get('shopName')!=store['shopName']:raise ValueError('店铺三要素回查不匹配，禁止写入')
- cli.mark_jdo_store_verified(store['profile'],int(store['venderId']),store['shopName']);return actual
+ shop_id=(data.get('shopBaseInfo') or {}).get('shopId')
+ if store.get('shopId') and str(shop_id or '')!=str(store['shopId']):raise ValueError('店铺编号与原资料包不一致')
+ cli.mark_jdo_store_verified(store['profile'],int(store['venderId']),store['shopName'],shop_id)
+ return {**actual,**({'shopId':shop_id} if shop_id else {})}
 
 def sku_detail_pending(detail, expected):
     """Return local SKU keys whose remote productDetailDesc.desc is still empty."""
@@ -378,7 +381,10 @@ def _prepare_package(root,reference,*,confirm,digest):
  root=Path(root);m=check_review(root,digest)
  if not (m.get('imageReview') or {}).get('ok') or m['imageReview'].get('digest')!=digest or m.get('qualityProblems'):raise ValueError('User must accept current image identity/text before platform preparation')
  if m.get('productId') or load(root/'state.json',{}).get('status') in ('SUBMITTING','UNKNOWN','SUCCEEDED'):raise ReconcileRequired('Reconcile the existing submission first')
- listing=build_listing(m,root,reference);verify_store(m['store']);began=time.monotonic();runtime=root/'.publish';runtime.mkdir(exist_ok=True)
+ verify_store(m['store'])
+ facts = m.get('facts') or {}
+ cli.check_write_brand(facts.get('categoryId'), facts.get('brandId'))
+ listing=build_listing(m,root,reference);began=time.monotonic();runtime=root/'.publish';runtime.mkdir(exist_ok=True)
  ledger_path=runtime/'uploads.json';uploads=load(ledger_path,{}) or {};zone=reference['media']['zoneId'];cat=reference['media']['defaultCategoryId']
  for image in listing['images']:
   file=package_path(root,image['localPath']);hash_=sha(file);record=uploads.get(hash_) or {}
@@ -427,6 +433,7 @@ def publish_package(root,*,confirm,digest):
   latest=load(state_path,{}) or {}
   if latest.get('status') in ('SUBMITTING','UNKNOWN','SUCCEEDED','REJECTED') or read_manifest(root).get('productId'):return reconcile_package(root)
   check_review(root,digest)
+  cli.check_publish_body(load(runtime/'publish-body.json'))
   atomic_json(state_path,{'status':'SUBMITTING','itemNumber':prepared['itemNumber'],'bodySha256':prepared['bodySha256']})
   try:response=cli.run_jdo_large(url='/rest/sp-product/v0/product-applies',method='POST',body_path=runtime/'publish-body.json',skill_id='jdo-product-publish',yes=True)
   except cli.JdoError as e:
@@ -532,11 +539,13 @@ def main(argv=None):
  for stream in (sys.stdout,sys.stderr):
   if hasattr(stream,'reconfigure'):stream.reconfigure(encoding='utf-8',errors='replace')
  parser=argparse.ArgumentParser(description=__doc__);sub=parser.add_subparsers(dest='command',required=True)
+ import listing_eligibility_entry as eligibility
+ eligibility.register(sub)
  init=sub.add_parser('init');init.add_argument('--package',required=True,type=Path);init.add_argument('--shop',required=True);init.add_argument('--photos',nargs='+',required=True,type=Path);init.add_argument('--title',required=True)
  choice=init.add_mutually_exclusive_group(required=True);choice.add_argument('--reference');choice.add_argument('--no-reference',action='store_true')
  for name in ('refresh','reference','set-facts','questions','make-plan','generate','review','accept-images','prepare','publish','verify','reconcile','confirm-not-created','discover-sale-templates','apply-sale-templates'):
   p=sub.add_parser(name);p.add_argument('--package',required=True,type=Path)
-  if name=='refresh':p.add_argument('--category-id',type=int,required=True);p.add_argument('--category-name',default='');p.add_argument('--brand-category-id',type=int)
+  if name=='refresh':p.add_argument('--timeout-seconds',type=float,default=45);p.add_argument('--term',action='append',default=[],help='从本店授权类目按商品事实查找，可重复');p.add_argument('--category-id',type=int);p.add_argument('--category-name',default='');p.add_argument('--brand-category-id',type=int)
   if name=='confirm-not-created':p.add_argument('--reason',required=True)
   if name=='set-facts':p.add_argument('--facts',required=True,type=Path);p.add_argument('--style',type=Path)
   if name=='make-plan':p.add_argument('--preview',action='store_true');p.add_argument('--only',choices=['detail'],help='只重做详情模块（已有主图/SKU图不变）')
@@ -547,8 +556,12 @@ def main(argv=None):
   p=sub.add_parser(name);p.add_argument('--package',required=True,type=Path);p.add_argument('--image-id',required=True)
   if name=='make-sample':p.add_argument('--image-prompts-file',required=True,type=Path)
   if name=='accept-sample':p.add_argument('--evidence',required=True)
- args=parser.parse_args(argv);root=args.package.resolve();command=args.command;command_began=time.monotonic()
+ args=parser.parse_args(argv);command=args.command;command_began=time.monotonic()
  try:
+  if command=='eligibility':
+   result=eligibility.check(args,cli,read_manifest,atomic_json)
+   print(json.dumps(result,ensure_ascii=False,indent=2));return 0
+  root=args.package.resolve()
   if command=='init':
    shop=args.shop
    if shop.lower().endswith('.lnk'):
@@ -557,8 +570,14 @@ def main(argv=None):
     shop=link.stem.removeprefix('京麦-')
    result=create_package(root,ensure_shop(shop),args.photos,args.title,args.reference,True)
   elif command=='refresh':
-   m=read_manifest(root);verify_store(m['store']);r=cli.refresh_reference(root/'reference.json',args.category_id,args.category_name,args.brand_category_id);r['store']=m['store'];atomic_json(root/'reference.json',r)
-   result={'category':r['category'],'brandlessAllowed':any(str(b.get('brandId'))=='-1' for b in r['brands'])}
+   with eligibility.read_budget(args.timeout_seconds):
+    m=read_manifest(root)
+    cli.verify_store_identity(m['store'], m['store']['profile'])
+    r=cli.refresh_reference(root/'reference.json', args.category_id, args.category_name, args.brand_category_id, terms=args.term)
+    r['store']=m['store']
+    atomic_json(root/'reference.json',r)
+   result={'category':r['category'],'brandlessAllowed':cli.brandless_option(r['schema']),
+           'authorizedBrandCount':r['authorizedBrandCount'],'thirdCategoryId':r['thirdCategoryId']}
   elif command=='reference':result=collect_reference(root)
   elif command=='set-facts':
    m=read_manifest(root);f=load(args.facts);reject_credentials(f)

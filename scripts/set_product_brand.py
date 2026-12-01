@@ -339,25 +339,13 @@ def verify_identity(profile: str, expected_shop: str) -> dict:
     vender_id = int(data.get("venderId") or 0)
     if shop != expected_shop or vender_id <= 0:
         raise RuntimeError(f"identity mismatch: profile={profile} venderId={vender_id} shop={shop} expected={expected_shop}")
-    cli.mark_jdo_store_verified(profile, vender_id, shop)
-    return {"profile": profile, "venderId": vender_id, "shopName": shop}
+    shop_id = (data.get("shopBaseInfo") or {}).get("shopId")
+    cli.mark_jdo_store_verified(profile, vender_id, shop, shop_id)
+    return cli.require_verified_jdo_store()
 
 
 def check_brand_available(category_id: int, brand_id: int) -> None:
-    """Preflight via brandName search; the full list has 2000+ entries, so
-    page-scanning is impractical. brandName + queryType=2 returns exact matches."""
-    result = with_retries(
-        lambda: cli.get("jdo-seller-info", "/rest/sp-seller/v0/vender-brands",
-                        {"categoryId": category_id, "queryType": 2, "brandName": BRAND_NAME_ARG[0]}),
-        4, 5, "vender-brands",
-    )
-    data = result.get("data")
-    brands = data if isinstance(data, list) else ((data or {}).get("brandList") or (data or {}).get("list") or [])
-    for brand in brands:
-        if int(brand.get("brandId") or 0) == brand_id:
-            print(f"brand preflight ok: {brand_id} {brand.get('brandName')}")
-            return
-    raise RuntimeError(f"brand {brand_id} not selectable for category {category_id}: {json.dumps(result, ensure_ascii=False)[:300]}")
+    cli.check_write_brand(category_id, brand_id, brand_name=BRAND_NAME_ARG[0] or None)
 
 
 def list_all_products() -> list[dict]:
@@ -448,7 +436,8 @@ def load_ledger_ok(ledger: Path) -> set[int]:
     return done
 
 
-def process_product(profile: str, product_id: int, brand_id: int, run_dir: Path, dry_run: bool) -> dict:
+def process_product(profile: str, product_id: int, brand_id: int, run_dir: Path, dry_run: bool,
+                    category_checks=None) -> dict:
     record = {"profile": profile, "productId": product_id}
     before = apply_detail(product_id)
     (run_dir / f"before_{product_id}.json").write_text(json.dumps(before, ensure_ascii=False), encoding="utf-8")
@@ -460,6 +449,18 @@ def process_product(profile: str, product_id: int, brand_id: int, run_dir: Path,
         record.update(ok=False, error=f"existing brand {current_brand} differs; refusing overwrite")
         return record
 
+    category_id = (before.get("productInfo", {}).get("categoryDetail") or {}).get("lastCategoryId")
+    checks = category_checks if category_checks is not None else {}
+    key = (profile, category_id, brand_id, BRAND_NAME_ARG[0])
+    if key not in checks:
+        try:
+            check_brand_available(category_id, brand_id)
+        except (ValueError, RuntimeError, OSError) as exc:
+            checks[key] = str(exc)
+            raise
+        checks[key] = None
+    elif checks[key] is not None:
+        raise ValueError(checks[key])
     normalized = normalize_colon_aliases(before)
     if normalized:
         record["aliasNormalized"] = normalized
@@ -545,10 +546,7 @@ def main() -> None:
         if not args.brand_name.strip():
             raise SystemExit("--brand-name is required for preflight in run/dry-run modes")
         BRAND_NAME_ARG[0] = args.brand_name.strip()
-        first_detail = apply_detail(int(products[0]["productId"]))
-        category_id = int(((first_detail.get("productInfo") or {}).get("categoryDetail") or {}).get("lastCategoryId") or 0)
-        if category_id:
-            check_brand_available(category_id, args.brand_id)
+
 
     done = load_ledger_ok(ledger) if not args.audit_only else set()
     if args.audit_only:
@@ -582,13 +580,14 @@ def main() -> None:
     log = io.open(ledger, "a", encoding="utf-8")
     ok = fail = skip = 0
     failures = []
+    category_checks = {}
     for index, product in enumerate(products, 1):
         pid = int(product["productId"])
         if pid in done:
             skip += 1
             continue
         try:
-            record = process_product(args.profile, pid, args.brand_id, run_dir, args.dry_run)
+            record = process_product(args.profile, pid, args.brand_id, run_dir, args.dry_run, category_checks)
         except Exception as exc:
             message = str(exc)
             record = {"profile": args.profile, "productId": pid, "ok": False, "error": message[:400],

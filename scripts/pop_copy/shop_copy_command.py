@@ -136,9 +136,15 @@ def reference(shop, detail, *, for_creation=True, with_sale_templates=True):
     schema = json.loads(response[0]) if isinstance(response[0], str) else response[0]
     if not isinstance(schema, dict) or not schema.get('componentList'):
         raise ValueError('当前店铺的类目模板缺少组件')
-    brands = (api.get('jdo-product-publish', '/rest/sp-seller/v0/vender-brands',
-                      {'queryType':2, 'categoryId':cid}).get('data') if for_creation else [])
-    result = {'shopIdentity':shop, 'category':{'id':cid}, 'schema':schema, 'brands':brands}
+    result = {'shopIdentity':shop, 'category':{'id':cid}, 'schema':schema, 'brands':[]}
+    if for_creation:
+        from listing_eligibility import authorized_reference
+        from listing_eligibility_entry import brands_for_template, read_budget
+        with read_budget():
+            eligibility = authorized_reference(api.get, shop, category_id=cid)
+            api.recheck_verified_jdo_store()
+        result.update(brands=brands_for_template(eligibility['brands'], schema), thirdCategoryId=eligibility['thirdCategoryId'],
+                      brandSource='shop-authorization')
     if with_sale_templates:
         import sale_attr_templates as sat
         structured = [n for n in copy._template_nodes(schema['componentList'])
