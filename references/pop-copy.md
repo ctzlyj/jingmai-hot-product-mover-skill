@@ -13,6 +13,10 @@ python scripts/jd_product_pipeline.py shop-copy copy-materials --source-profile 
 
 ## 同一问题只修一处
 
+已授权的两家店需要整品原样复刻时，从 `shop-copy freeze` 取得原店的 SKU、规格组合及各属性值的 `attrValuesSeqNo`。旧采集文件若只剩规格文字，回原店取这份证据。`prepare` 按源属性位次安排完整 SKU 行，各行保留自己的价格、库存、货号和图组。多个 SKU 可合法共用同一商家编码。
+
+回读按两店的规格组合核对 SKU，再分别比较每个销售属性的完整值序列。编号重新分配、位次起点或间隔变化时，核对相对先后。源位次缺失、同名值不能唯一对应或稀疏组合无法同时保住各维顺序时，发布候选列出具体缺口。后台回读与买家页展示分别验收。用 `python tests/pop_copy_sku_order_contract.py` 在本机跑合成样例。
+
 逐规格关联、素材迁移和短标题比对以本仓 `scripts/pop_copy/` 为源，店铺授权和 CLI 由当前宿主提供。初始实现取自商家版 `1c68ab954dc77fff30054f2c0a32273acdcf02d8`。业务变更先在本仓复现，修逻辑并补 `tests/test_copy_materials.py` 或 `tests/pop_copy_contract.py`。用完整 Git 提交和文件哈希同步到两版候选，分别从常规入口运行再发布。需要平台、宿主或真人的验收单独记录。
 
 ```text

@@ -33,6 +33,7 @@ from .pop_copy_pairing import (
 from .pop_copy_pairing import PUBLIC_GROUP
 from .safety import file_sha
 from .pop_copy_pairing import sku_rows
+from .sale_value_order import compare_orders, publication_rows
 
 
 def plan_copy(frozen):
@@ -76,7 +77,13 @@ def local_copy_draft(frozen):
         if html is None:
             need('details.'+channel,'原详情未返回','分别核对源商品电脑端和移动端详情。')
     rows=[]
-    for sid,sku in content['skus'].items():
+    try:
+        sku_order=publication_rows(sku_rows(frozen['sourceDetail'],frozen['sourceProductId']))
+    except ValueError as error:
+        need('saleValueOrder',str(error),'回读源商品各销售属性的排序，再核对目标类目的建品能力。')
+        sku_order=content['skus']
+    for sid in sku_order:
+        sku=content['skus'][sid]
         row={'sourceSkuId':sid,**deepcopy(sku)}
         for group_field,key,position in (('mainGroups','mainGroup','mainImages'),('rectangleGroups','rectangleGroup','rectangleImages')):
             groups=content[group_field]
@@ -303,7 +310,7 @@ def compare_copy(frozen,target_shop,target_detail,*,stock_rows=None,video_rows=N
     target=_view(target_detail,stock_rows,video_rows)
     pair_source,pairing,spec_gaps=_copy_pairing(frozen,source['skus'],target['skus'],target_schema)
     pairs=pairing['pairs']
-    checks=[]
+    checks=compare_orders(sku_rows(frozen['sourceDetail'],frozen['sourceProductId']),sku_rows(target_detail,target_pid))
     media=_media(frozen,media_evidence)
     video_media=_media(frozen,media_evidence,'videos')
     for field in ('title','itemNumber','categoryId','brandId','attributes','packSpecification'):
@@ -499,7 +506,13 @@ def _prepare_schema(frozen,reference,media,delivery):
     target_groups={role:{PUBLIC_GROUP:PUBLIC_GROUP} for role in ('mainGroup','rectangleGroup')}
     group_owners={role:{} for role in target_groups}
     sku_nodes=[]
-    for sid,row in content['skus'].items():
+    try:
+        sku_order=publication_rows(src_rows)
+    except ValueError as error:
+        missing.append(str(error))
+        sku_order=src_rows
+    for sid in sku_order:
+        row=content['skus'][sid]
         parts=[]
         if f'sku.{sid}.merchantSku' not in omitted and (row['merchantSku']!='' or 'SkuVendorSku' in catalog):
             add(parts,'SkuVendorSku',row['merchantSku'],True)

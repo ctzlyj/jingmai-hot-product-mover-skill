@@ -1,12 +1,14 @@
 ---
 name: jd-jingmai-hot-product-mover
-version: 1.3.2
+version: 1.3.3
 description: 将京东、淘宝或天猫商品链接及拼多多本地导出整理为可审核素材和标准 JSON/Excel，并通过京麦 jdo-cli 幂等发布、回查图片价格库存及自动上传主图视频。适用于 POP 商家跨来源搬运、修图后按原链接或商品表格重发、批量上架、失败恢复、新增来源/类目适配，以及本店在售链接的同款矩阵换主图上架、类目TOP销量SKU聚合草稿；不用于绕过登录、平台权限、版权授权或营销活动报名。
 ---
 
 # 爆品自动搬运上架京麦
 
 把“采集、审核、发品、视频绑定、发布后审计”视为一个可恢复事务，而不是一次盲目提交。
+
+两家已授权 POP 店之间整品原样复刻，使用 `shop-copy freeze` 读取源商品和每个销售属性值的位次，再用 `prepare` 准备草稿或单品请求。若旧采集记录只留下 SKU 和规格文字，先从原店回读销售属性顺序。发布后用 `compare` 核对目标后台各维度的完整值序列，买家页展示单独实测。
 
 两家已授权 POP 店搬家后核对内容时，从 `python scripts/jd_product_pipeline.py shop-copy` 选工具。`history-census` 将原发布回执与商品回读分别关联到目标链接。`copy-materials` 默认逐 SKU 和槽位只读盘点，接受多个明确交办的 `--target-product-id`，分别返回原图位、审核状态、缺口和回执。已授权补绑时加 `--confirm FILL_MISSING_COPY_MATERIALS`，请求中断后用相同范围重跑并核对原记录。`copy-short-titles` 逐 SKU 比对，为目标店有明确空值的规格生成官方导入表，携带文件哈希交给信息分模块。用法与回归见 [跨店素材核对](references/pop-copy.md)。
 
