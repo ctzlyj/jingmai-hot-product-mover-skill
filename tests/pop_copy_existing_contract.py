@@ -56,6 +56,8 @@ def sample(case):
         if not source:
             for group in detail["material"]["mainImages"]:
                 group["imageInfoList"][0]["imgUrl"] = "jfs/target-only/" + group["uuid"] + ".jpg"
+                if case == "target-image-change" and group["uuid"] == "12-51-0":
+                    group["imageInfoList"][0]["imgUrl"] = "jfs/updated/first.jpg"
         for row in detail["skuList"]:
             if case == "alias-rewritten":
                 attr = row["saleAttrs"][0]
@@ -64,6 +66,8 @@ def sample(case):
                     attr["attrValueAlias"] = "Walnut (display alias)"
             if not source:
                 row["logo"] = "jfs/target-edited/" + str(row["skuId"]) + ".jpg"
+                if case == "target-image-change" and row["skuId"] == 801:
+                    row["logo"] = "jfs/updated/logo.jpg"
                 if case == "match" and row["skuId"] == 806:
                     row["outerId"] = "updated"
                     row["priceInfo"]["jdPrice"] = "32.00"
@@ -180,7 +184,7 @@ def run(root, prefix=None, merchant_root=None):
                 receipt = json.loads(result.stdout.strip().splitlines()[-1])
             except (IndexError, ValueError) as exc:
                 raise AssertionError((case, result.returncode, result.stdout[-700:], result.stderr[-900:])) from exc
-            if case in ("wrong-product", "other-shop", "wrong-scope-stock", "repeat-selection", "wrong-link"):
+            if case in ("wrong-product", "other-shop", "wrong-scope-stock", "repeat-selection", "wrong-link", "wrong-baseline"):
                 assert not receipt["ok"] and not dest.exists(), (case, receipt)
                 return
             assert receipt.get("platformWrites") == 0 and receipt.get("reportFile"), (case, receipt)
@@ -191,7 +195,9 @@ def run(root, prefix=None, merchant_root=None):
             assert detail_reads == [("fixture-source", 701), ("fixture-target", 802)], (case, detail_reads)
             report = json.loads(Path(receipt["reportFile"]).read_text(encoding="utf8"))
             assert (report["sourceProductId"], report["targetProductId"]) == ("701", "802")
-            assert report["consumerPageStatus"] == "unchecked" and report["targetImageBaseline"] == "not-provided"
+            assert report["consumerPageStatus"] == "unchecked"
+            if "--target-image-baseline" not in extra:
+                assert report["targetImageBaseline"] == "not-provided"
             assert Path(receipt["csvFile"]) == dest
             with dest.open(encoding="utf-8-sig", newline="") as stream:
                 rows = list(csv.DictReader(stream))
@@ -233,6 +239,25 @@ def run(root, prefix=None, merchant_root=None):
         assert any(r["targetLogo"] != r["sourceLogo"] for r in unchanged["rows"])
         assert all(r["targetFirstImage"].startswith("jfs/target-only/") and r["sourceFirstImage"]
                    for r in unchanged["rows"])
+        baseline = Path(unchanged["reportFile"])
+        digest = sha256(baseline.read_bytes()).hexdigest()
+        images, _ = compare("target-image-same", ["--target-image-baseline", str(baseline)])
+        assert images["ok"] and images["targetImageBaseline"] == "verified"
+        proof = images["targetImageComparison"]
+        assert proof["baselineSha256"] == digest and proof["checkedAt"] == unchanged["checkedAt"]
+        assert Path(proof["baselineFile"]) == baseline
+        changed, _ = compare("target-image-change", ["--target-image-baseline", str(baseline)])
+        assert not changed["ok"] and changed["targetImageBaseline"] == "different"
+        slots = {r["targetSkuId"]: (r["logoStatus"], r["firstImageStatus"]) for r in changed["targetImageComparison"]["rows"]}
+        assert slots == {"808": ("verified", "different"), "806": ("verified", "different"),
+                         "801": ("different", "verified"), "809": ("verified", "verified")}
+        # An independent synthetic comparison receipt for another product cannot stand in for this target.
+        from uuid import uuid4
+        wrong_file = baseline.parent.parent / uuid4().hex / "comparison.json"
+        wrong_file.parent.mkdir()
+        save(wrong_file, {**unchanged, "targetProductId": "899", "reportFile": str(wrong_file)})
+        compare("wrong-baseline", ["--target-image-baseline", str(wrong_file)])
+        assert sha256(baseline.read_bytes()).hexdigest() == digest
         swapped, _ = compare("swapped")
         assert swapped["checks"][0]["status"] == "different"
         ambiguous, rows = compare("ambiguous")
@@ -248,11 +273,12 @@ def run(root, prefix=None, merchant_root=None):
         axis = interior["checks"][0]
         assert axis["missingFromTarget"] == ["Finish 4", "Finish 11"] and not axis["extraInTarget"]
         assert len(axis["commonSourceOrder"]) == 30 and axis["commonRelativeOrder"] == "verified"
-        after, rows = compare("after-addition")
+        after, rows = compare("after-addition", ["--target-image-baseline", missing["reportFile"]])
         assert after["matchedSkuCount"] == 32 and len(rows) == 32
         assert sum(r["detailStockStatus"] == "different" for r in rows[6:]) == 18
         assert all(r["targetDetailStock"] == "0" and r["targetServiceStock"] == "" and
                    r["stockServiceStatus"] == "needs-evidence" for r in rows[6:])
+        assert all(r["targetLogoBaselineStatus"] == r["targetFirstImageBaselineStatus"] == "needs-evidence" for r in rows[6:])
         gap, rows = compare("source-missing-order")
         assert gap["skuLinkOrder"]["status"] == "needs-evidence" and all(not r["sourceOrder"] for r in rows)
         sparse, rows = compare("sparse")

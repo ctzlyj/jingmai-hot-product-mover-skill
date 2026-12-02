@@ -31,6 +31,8 @@ CSV 可省略，入口在本机回执目录自动保存 CSV 和 JSON。从 JSON 
 {"targetShopId":"12","targetVenderId":"112","targetProductId":"802","rules":[{"name":"包装","dimension":1,"attrId":"51","groups":[{"label":"单件","valueIds":["v1","v3"]},{"label":"套装","valueIds":["v2","v4"]}]},{"name":"安装方式","dimension":1,"attrId":"51","groups":[{"label":"壁挂","valueIds":["v1","v2"]},{"label":"桌面","valueIds":["v3","v4"]}]}]}
 ```
 
+核对目标店之前优化过的首图时，传 `--target-image-baseline <同一安装先前生成的 comparison.json>`。用同一目标店、商品及 SKU 的先前回读分别核当前 logo 和主图组第 1 位。回执附基线 SHA256、观察时间和逐 SKU 的两项差异。新 SKU、旧报告未覆盖的目标或缺图位证据会保留待核。记录变化表示这两次后台读数发生变化，是否来自某次优化或发生串配，要结合该次任务绑定回执核实。
+
 商家问原因、要对照表或要求核查整批时，把已确认的每对商品各核一次。原任务的历史写入授权只说明此前做过什么，本轮修改的商品、字段与顺序以当前交办为准。缺件、零库存或分组不符在此次报告里逐条列明。用 `python tests/pop_copy_existing_contract.py` 重跑上述只读入口，支持 `--merchant-root` 和 `--entry-json`。
 
 ## 原样复刻

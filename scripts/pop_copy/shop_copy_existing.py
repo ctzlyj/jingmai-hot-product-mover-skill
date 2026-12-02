@@ -12,6 +12,7 @@ from .safety import SafetyError, atomic_json, read_json, safe_join
 from .sale_group_audit import audit_sale_groups, target_sale_values
 from .sale_value_order import compare_orders, observed_order, publication_rows
 from .state import merchant_home
+from .target_image_baseline import compare_target_images
 
 
 def register(subs):
@@ -23,6 +24,7 @@ def register(subs):
         parser.add_argument(f'--{side}-sku-id', help='原交办给出的链接 SKU，核对其属于所选商品')
     parser.add_argument('--csv', type=Path, help='保存到指定的新 CSV 文件，默认随 JSON 回执保存')
     parser.add_argument('--grouping-file', type=Path, help='本次商家指定的目标规格分组 JSON')
+    parser.add_argument('--target-image-baseline', type=Path, help='同一安装内早先核对该目标商品的 comparison.json')
 
 
 def _id(value):
@@ -226,10 +228,18 @@ def run(args, entry):
                  target_stocks, pairs) for n, s in enumerate(source_ids, 1)]
     source_images = _first_images(left, source)
     target_images = _first_images(right, target)
+    observations = [{'targetSkuId': sku, 'logo': data.get('logo'), 'firstImage': target_images.get(sku)}
+                    for sku, data in target.items()]
+    image_comparison = compare_target_images(args.target_image_baseline, target_shop, tid, observations, merchant_home())
+    image_checks = {r['targetSkuId']: r for r in image_comparison['rows']}
     unmatched_targets = sorted(set(target) - set(pairs['pairs'].values()), key=int)
     for row in rows:
         row.update(sourceProductId=sid, targetProductId=tid, sourceFirstImage=source_images.get(row['sourceSkuId']),
                    targetFirstImage=target_images.get(row['targetSkuId']))
+        image = image_checks.get(row['targetSkuId'], {})
+        fallback = 'not-provided' if row['targetSkuId'] else 'unpaired'
+        row.update(targetLogoBaselineStatus=image.get('logoStatus', fallback),
+                   targetFirstImageBaselineStatus=image.get('firstImageStatus', fallback))
         if row['targetSkuId']:
             row['pairStatus'] = 'matched'
         elif not unmatched_targets and row['pairReason'] == 'no-exact-target-specifications':
@@ -243,6 +253,8 @@ def run(args, entry):
     statuses = {c['status'] for c in checks} | {state for totals in counts.values() for state in totals}
     if order['status'] == 'needs-evidence':
         statuses.add('needs-evidence')
+    if args.target_image_baseline:
+        statuses.add(image_comparison['status'])
     if matched != len(source) or matched != len(target):
         statuses.add('different')
     if any(row['pairStatus'] == 'unverified' for row in rows):
@@ -265,7 +277,8 @@ def run(args, entry):
               'readbackView': 'seller-product-detail', 'consumerPageStatus': 'unchecked', 'buyerPurchaseStatus': 'unverified',
               'stockEvidence': {'detailStock': 'skuList[].stockNum', 'serviceStock': 'GET /rest/sp-product/v0/sku-stocks',
                                 'venderScene': 1, 'comparableServiceStock': 'single-unpartitioned-warehouse-only'},
-              'targetImageBaseline': 'not-provided', 'imageEvidence': 'current-sku-logo-and-resolved-main-slot-1', 'skuLinkOrder': order,
+              'targetImageBaseline': image_comparison['status'], 'imageEvidence': 'current-sku-logo-and-resolved-main-slot-1',
+              'targetImageComparison': {k: v for k, v in image_comparison.items() if k != 'rows'}, 'skuLinkOrder': order,
               'fieldCounts': counts, 'checks': checks, 'targetSaleValues': target_sale_values(right, tid),
               'merchantGrouping': grouping_report}
     out = safe_join(merchant_home(), 'work/shop-copy-comparisons/' + uuid4().hex)
@@ -278,6 +291,7 @@ def run(args, entry):
     report_file = out / 'comparison.json'
     report.update(csvFile=str(csv_file), reportFile=str(report_file))
     atomic_json(report_file, {**report, 'rows': rows, 'unmatchedTargetSkuIds': unmatched_targets,
+                              'targetImageObservations': observations, 'targetImageComparison': image_comparison,
                               'unmatchedTargetStocks': {s: target_stocks[s] for s in unmatched_targets},
                               'stockServiceRequests': {'source': source_requests, 'target': target_requests}})
     return report
