@@ -32,10 +32,16 @@ def fixture_cli():
         data = sample["detail"]
     elif path.endswith("/sku-stocks"):
         assert set(params["skuIdList"]) <= {r["skuId"] for r in sample["detail"]["skuList"]}
+        if sample.get("failedStockSku") in params["skuIdList"]:
+            print(json.dumps({"success": False, "errorList": [{"code": "fixture-stock-unavailable"}]}))
+            return
         data = [r for r in sample["service"] if r["skuId"] in params["skuIdList"]]
     else:
         raise AssertionError(path)
-    print(json.dumps({"success": True, "data": data}))
+    response = {"success": True, "data": data}
+    if path.endswith("/sku-stocks") and sample.get("partialStock"):
+        response["paginationData"] = {"pageNum": 1, "totalItems": len(data) + 2}
+    print(json.dumps(response))
 
 
 def sample(case):
@@ -76,7 +82,7 @@ def sample(case):
                     row["saleAttrs"][dim].update(attrValueAlias=f"Choice {rank}", attrValues=f"{shop}-{dim}-{rank}",
                                                  attrValuesSeqNo=10 + rank)
                 detail["skuList"].append(row)
-        if case in ("before-addition", "after-addition", "missing-interior", "grouped", "unclassified"):
+        if case in ("before-addition", "after-addition", "missing-interior", "grouped", "unclassified", "stock-chunk"):
             template = detail["skuList"][0]
             detail["skuList"] = []
             for n in reversed(range(32)):
@@ -93,7 +99,22 @@ def sample(case):
                 row["saleAttrs"] = [{**attr, "attrValueAlias": f"Finish {n}", "attrValues": str(n + shop * 100),
                                      "attrValuesSeqNo": n * 3 + 1}]
                 detail["skuList"].append(row)
-        service = [{"skuId": r["skuId"], "productId": pid, "stockNum": r["stockNum"]} for r in detail["skuList"]]
+        service = [{"skuId": r["skuId"], "productId": pid, "warehouseId": 0, "stockNum": r["stockNum"]} for r in detail["skuList"]]
+        if case == "stock-locations":
+            # Cross-shop location IDs have independent meanings. Two warehouses can even return a negative stock.
+            sku = 907 if source else 808
+            seed = next(r for r in service if r["skuId"] == sku)
+            seed.update(warehouseId=7 if source else 29, stockNum=-3, reserveNum=2, orderBookingNum=1)
+            service.append({**seed, "warehouseId": 8 if source else 35, "stockNum": 7})
+            duplicate = next(r for r in service if r["skuId"] == (104 if source else 806))
+            service.append({**duplicate, "stockNum": -2})
+            negative = next(r for r in service if r["skuId"] == (706 if source else 801))
+            negative["stockNum"] = -2 if source else -4
+            detail_row = next(r for r in detail["skuList"] if r["skuId"] == negative["skuId"])
+            detail_row["stockNum"] = -5 if source else -3
+            store = next(r for r in service if r["skuId"] == (305 if source else 809))
+            del store["warehouseId"]
+            store["storeId"] = 29 if source else 7
         if not source and case == "after-addition":
             service = [r for r in service if r["skuId"] < 2006]
         if not source and case == "wrong-product":
@@ -104,6 +125,10 @@ def sample(case):
             service[0]["productId"] = 804
         profiles[profile] = {"shop": {"shopId": shop, "venderId": shop + 100, "shopName": profile},
                              "selected": pid, "detail": detail, "service": service}
+        if not source and case == "stock-chunk":
+            profiles[profile]["failedStockSku"] = 2031
+        if not source and case == "stock-page":
+            profiles[profile]["partialStock"] = True
     return profiles
 
 
@@ -147,6 +172,8 @@ def run(root, prefix=None, merchant_root=None):
         def compare(case, extra=()):
             save(tool / "case.json", sample(case))
             dest = state / (case + ".csv")
+            call_log = tool / "calls.jsonl"
+            offset = call_log.stat().st_size if call_log.exists() else 0
             result = subprocess.run([*prefix, "compare-existing", *flags, "--csv", str(dest), *extra], env=env,
                                     capture_output=True, encoding="utf8", errors="replace", timeout=150)
             try:
@@ -157,6 +184,11 @@ def run(root, prefix=None, merchant_root=None):
                 assert not receipt["ok"] and not dest.exists(), (case, receipt)
                 return
             assert receipt.get("platformWrites") == 0 and receipt.get("reportFile"), (case, receipt)
+            with call_log.open("rb") as stream:
+                stream.seek(offset)
+                one_run = [json.loads(line) for line in stream]
+            detail_reads = [(profile, p["productId"]) for _, url, profile, p in one_run if url.endswith("/products/{productId}")]
+            assert detail_reads == [("fixture-source", 701), ("fixture-target", 802)], (case, detail_reads)
             report = json.loads(Path(receipt["reportFile"]).read_text(encoding="utf8"))
             assert (report["sourceProductId"], report["targetProductId"]) == ("701", "802")
             assert report["consumerPageStatus"] == "unchecked" and report["targetImageBaseline"] == "not-provided"
@@ -166,12 +198,36 @@ def run(root, prefix=None, merchant_root=None):
             assert [r["sourceSkuId"] for r in report["rows"]] == [r["sourceSkuId"] for r in rows]
             return report, rows
 
+        warehouses, rows = compare("stock-locations")
+        assert warehouses["matchedSkuCount"] == 4 and len(rows) == 4
+        multi, duplicate, negative, store = rows
+        targets = json.loads(multi["targetServiceRows"])
+        assert [(x["warehouseId"], x["stockNum"], x["reserveNum"], x["orderBookingNum"]) for x in targets] == [
+            (29, -3, 2, 1), (35, 7, 2, 1)]
+        assert multi["targetServiceStock"] == "" and multi["stockServiceStatus"] == "needs-evidence"
+        assert multi["priceStatus"] == "verified" and multi["targetServiceBasis"] == "location-rows-only"
+        assert duplicate["targetServiceBasis"] == "conflicting-location" and not duplicate["targetServiceStock"]
+        assert (negative["sourceServiceStock"], negative["targetServiceStock"], negative["stockServiceStatus"]) == ("-2", "-4", "different")
+        assert (negative["sourceDetailStock"], negative["targetDetailStock"], negative["detailStockStatus"]) == ("-5", "-3", "different")
+        assert json.loads(store["targetServiceRows"])[0]["storeId"] == 7 and store["stockServiceStatus"] == "needs-evidence"
+        page, rows = compare("stock-page")
+        assert all(r["targetServiceBasis"] == "partial-response" and not r["targetServiceStock"] and
+                   json.loads(r["targetServiceRows"]) for r in rows)
+        assert page["stockServiceRequests"]["target"][0]["paginationData"]["totalItems"] == 6
+        chunks, rows = compare("stock-chunk")
+        assert len(rows) == 32 and sum(r["targetServiceBasis"] == "request-failed" for r in rows) == 20
+        assert sum(r["stockServiceStatus"] == "verified" for r in rows) == 12
+        assert [r["status"] for r in chunks["stockServiceRequests"]["target"]] == ["request-failed", "received"]
         match, csvrows = compare("match")
         assert [(r["sourceSkuId"], r["targetSkuId"]) for r in csvrows] == [(str(x[0]), str(x[1])) for x in ITEMS]
         assert csvrows[1]["targetUrl"] == "https://item.jd.com/806.html"
         assert csvrows[1]["merchantSkuStatus"] == csvrows[1]["priceStatus"] == "different"
         assert all(r["stockServiceStatus"] == "verified" for r in csvrows)
         assert match["checks"][0]["source"] == ["Walnut", "Ash"]
+        axes = match["targetSaleValues"]["axes"]
+        assert [(a["dimension"], a["attrId"]) for a in axes] == [(1, "51"), (2, "62")]
+        assert [(v["valueId"], v["displayName"]) for v in axes[0]["values"]] == [("12-51-0", "Walnut"), ("12-51-1", "Ash")]
+        assert axes[0]["orderedValueIds"] == ["12-51-0", "12-51-1"] and match["merchantGrouping"]["status"] == "not-requested"
         unchanged, _ = compare("retained-target-images", ["--source-sku-id", "907", "--target-sku-id", "808"])
         assert unchanged["ok"] and unchanged["targetSelectedSkuId"] == "808"
         assert any(r["targetLogo"] != r["sourceLogo"] for r in unchanged["rows"])
@@ -207,6 +263,7 @@ def run(root, prefix=None, merchant_root=None):
         renamed, rows = compare("alias-rewritten")
         assert renamed["status"] == "needs-evidence" and renamed["skuCountShortfall"] == renamed["confirmedAbsentSourceSkuCount"] == 0
         assert renamed["unmatchedSourceSkuCount"] == renamed["unmatchedTargetSkuCount"] == 2
+        assert set(renamed["unmatchedTargetStocks"]) == set(renamed["unmatchedTargetSkuIds"])
         assert sum(r["pairStatus"] == "unverified" and not r["targetUrl"] for r in rows) == 2
         # One classification is continuous while another on the same axis is interleaved.
         def rule(name, key):

@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from . import pop_copy_pairing as pairing
 from .safety import SafetyError, atomic_json, read_json, safe_join
+from .sale_group_audit import audit_sale_groups, target_sale_values
 from .sale_value_order import compare_orders, observed_order, publication_rows
 from .state import merchant_home
 
@@ -34,24 +35,89 @@ def _selection(ids, sku):
     return ids[0]
 
 
+def _stock_number(value):
+    # The stock service can report a negative balance. Zero and an absent field have different meanings.
+    return int(value) if re.fullmatch(r'[+-]?[0-9]+', str(value)) else None
+
+
+_STOCK_FIELDS = ('skuId', 'productId', 'warehouseId', 'storeId', 'stockNum', 'reserveNum',
+                 'orderBookingNum', 'unpaidBookingNum', 'appBookingNum', 'notForSaleNum')
+
+
+def _complete_stock_response(reply, count):
+    meta = reply.get('paginationData')
+    for obj in (reply, meta if isinstance(meta, dict) else {}):
+        if any(str(obj.get(key, False)).lower() not in ('false', '0', 'none') for key in ('hasMore', 'hasNext', 'hasNextPage')):
+            return False
+    if 'paginationData' not in reply or meta is None:
+        return True  # The stock-list contract uses skuIdList and does not require pagination parameters.
+    return (isinstance(meta, dict) and _stock_number(meta.get('totalItems')) == count
+            and _stock_number(meta.get('pageNum', meta.get('currentPage', 1))) == 1
+            and _stock_number(meta.get('totalPages', 1)) in (0, 1))
+
+
+def _stock_result(rows, gap):
+    evidence = {'rows': rows, 'value': None}
+    if gap or not rows:
+        return {**evidence, 'basis': gap or 'no-stock-row'}
+    by_location = {}
+    for row in rows:
+        location = tuple(str(row.get(k)) if row.get(k) is not None else None for k in ('warehouseId', 'storeId'))
+        by_location.setdefault(location, []).append(row)
+    for observations in by_location.values():
+        if len(observations) > 1:
+            reason = 'duplicate-location' if all(r == observations[0] for r in observations) else 'conflicting-location'
+            return {**evidence, 'basis': reason}
+    # Warehouse 0 is documented as unpartitioned. Other warehouse/store IDs are shop-local.
+    if len(rows) == 1 and ('0', None) in by_location:
+        value = _stock_number(rows[0].get('stockNum'))
+        return {**evidence, 'value': value, 'basis': 'unpartitioned-warehouse' if value is not None else 'missing-stock-number'}
+    return {**evidence, 'basis': 'location-rows-only' if (None, None) not in by_location else 'location-unreported'}
+
+
+def _read_stocks(api, product_id, sku_rows):
+    ids = list(sku_rows)
+    observations = {}
+    requests = []
+    for offset in range(0, len(ids), 20):
+        chunk = ids[offset:offset + 20]
+        by_sku = {sid: [] for sid in chunk}
+        gap = None
+        pagination = None
+        try:
+            reply = api.get('jdo-product-status', '/rest/sp-product/v0/sku-stocks',
+                            {'skuIdList': [int(sid) for sid in chunk], 'venderScene': 1})
+            rows = reply.get('data')
+            pagination = reply.get('paginationData')
+            if not isinstance(rows, list):
+                rows, gap = [], 'unreadable-response'
+            elif not _complete_stock_response(reply, len(rows)):
+                gap = 'partial-response'
+            for item in rows:
+                if not isinstance(item, dict):
+                    gap = 'unreadable-response'
+                    continue
+                sid = str(item.get('skuId'))
+                if sid not in by_sku or str(item.get('productId', product_id)) != product_id:
+                    raise ValueError('库存服务回执包含本次商品或查询范围外的 SKU')
+                by_sku[sid].append({k: item[k] for k in _STOCK_FIELDS if k in item})
+        except api.JdoError:
+            gap = 'request-failed'
+        observations.update({sid: _stock_result(rows, gap) for sid, rows in by_sku.items()})
+        requests.append({'skuIds': chunk, 'returnedRows': sum(map(len, by_sku.values())),
+                         'status': gap or 'received', 'paginationData': pagination})
+    return observations, requests
+
+
 def _read_side(entry, config, profile, product_id, selected_sku):
     shop = entry.verify(config, profile)
     detail = entry.read_owned_detail(int(product_id))
     rows = pairing.sku_rows(detail, product_id)
     if not all(_id(sid) for sid in rows) or selected_sku and selected_sku not in rows:
         raise ValueError('商品回读与本次选择的链接 SKU 不符，请重新定位商品')
-    stocks = {}
-    try:
-        service = entry.api.query_sku_stocks([int(sid) for sid in rows])
-    except entry.api.JdoError:
-        service = []
-    for item in service:
-        sid = str(item['skuId'])
-        if sid not in rows or sid in stocks or str(item.get('productId', product_id)) != product_id:
-            raise ValueError('库存服务回执包含重复或所选商品范围外的 SKU')
-        stocks[sid] = pairing._number(item.get('stockNum'), True)
+    stocks, requests = _read_stocks(entry.api, product_id, rows)
     entry.api.recheck_verified_jdo_store()
-    return shop, detail, rows, stocks
+    return shop, detail, rows, stocks, requests
 
 
 def _source_order(rows):
@@ -86,9 +152,11 @@ def _axis_checks(source, target):
 
 
 def _fields(row, service_stock):
+    service = service_stock or {'value': None, 'basis': 'unpaired', 'rows': []}
     return {'MerchantSku': str(row['outerId']) if row.get('outerId') is not None else None,
             'Price': pairing._number((row.get('priceInfo') or {}).get('jdPrice')),
-            'DetailStock': pairing._number(row.get('stockNum'), True), 'ServiceStock': service_stock,
+            'DetailStock': _stock_number(row.get('stockNum')), 'ServiceStock': service['value'],
+            'ServiceBasis': service['basis'], 'ServiceRows': service['rows'],
             'Logo': row.get('logo')}
 
 
@@ -147,8 +215,10 @@ def run(args, entry):
         raise ValueError('请提供目标商品的明确分组规则 JSON 对象')
     if args.csv and (args.csv.suffix.lower() != '.csv' or args.csv.exists()):
         raise ValueError('请为本次对照选择一个尚未使用的 CSV 文件名')
-    source_shop, left, source, source_stocks = _read_side(entry, args.source_config, args.source_profile, sid, args.source_sku_id)
-    target_shop, right, target, target_stocks = _read_side(entry, args.target_config, args.target_profile, tid, args.target_sku_id)
+    source_shop, left, source, source_stocks, source_requests = _read_side(
+        entry, args.source_config, args.source_profile, sid, args.source_sku_id)
+    target_shop, right, target, target_stocks, target_requests = _read_side(
+        entry, args.target_config, args.target_profile, tid, args.target_sku_id)
     frozen = pairing.freeze_copy(source_shop, target_shop, left)  # In memory only; no revision, task, or grant.
     pairs = pairing.pair_frozen_target_skus(frozen, right)
     source_ids, order = _source_order(source)
@@ -179,7 +249,6 @@ def run(args, entry):
         statuses.add('needs-evidence')
     grouping_report = {'status': 'not-requested'}
     if grouping is not None:
-        from .sale_group_audit import audit_sale_groups
         grouping_report = audit_sale_groups(grouping, target_shop, tid, right)
         statuses.add(grouping_report['status'])
     status = ('needs-evidence' if 'needs-evidence' in statuses else
@@ -194,9 +263,11 @@ def run(args, entry):
               'confirmedAbsentSourceSkuCount': sum(row['pairStatus'] == 'absent-from-target-readback' for row in rows),
               'unmatchedSourceSkuCount': len(source) - matched, 'unmatchedTargetSkuCount': len(target) - matched,
               'readbackView': 'seller-product-detail', 'consumerPageStatus': 'unchecked', 'buyerPurchaseStatus': 'unverified',
-              'stockEvidence': {'detailStock': 'skuList[].stockNum', 'serviceStock': 'GET /rest/sp-product/v0/sku-stocks'},
+              'stockEvidence': {'detailStock': 'skuList[].stockNum', 'serviceStock': 'GET /rest/sp-product/v0/sku-stocks',
+                                'venderScene': 1, 'comparableServiceStock': 'single-unpartitioned-warehouse-only'},
               'targetImageBaseline': 'not-provided', 'imageEvidence': 'current-sku-logo-and-resolved-main-slot-1', 'skuLinkOrder': order,
-              'fieldCounts': counts, 'checks': checks, 'merchantGrouping': grouping_report}
+              'fieldCounts': counts, 'checks': checks, 'targetSaleValues': target_sale_values(right, tid),
+              'merchantGrouping': grouping_report}
     out = safe_join(merchant_home(), 'work/shop-copy-comparisons/' + uuid4().hex)
     out.mkdir(parents=True)
     csv_file = (args.csv or out / 'sku-comparison.csv').absolute()
@@ -206,5 +277,7 @@ def run(args, entry):
         writer.writerows({k: _csv_value(v) for k, v in row.items()} for row in rows)
     report_file = out / 'comparison.json'
     report.update(csvFile=str(csv_file), reportFile=str(report_file))
-    atomic_json(report_file, {**report, 'rows': rows, 'unmatchedTargetSkuIds': unmatched_targets})
+    atomic_json(report_file, {**report, 'rows': rows, 'unmatchedTargetSkuIds': unmatched_targets,
+                              'unmatchedTargetStocks': {s: target_stocks[s] for s in unmatched_targets},
+                              'stockServiceRequests': {'source': source_requests, 'target': target_requests}})
     return report

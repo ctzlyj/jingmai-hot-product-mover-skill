@@ -4,7 +4,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from pop_copy.sale_group_audit import audit_sale_groups
+from pop_copy.sale_group_audit import audit_sale_groups, target_sale_values
 
 
 SHOP = {'shopId': '12', 'venderId': '112', 'profile': 'synthetic-target', 'shopName': 'Fixture'}
@@ -56,6 +56,40 @@ class GroupAuditTests(unittest.TestCase):
         rules['rules'][1]['groups'] = [{'label': 'magnetic', 'valueIds': ['V9']},
                                        {'label': 'nonmagnetic', 'valueIds': ['V4', 'V7', 'V2']}]
         self.assertEqual(audit(rules, item)['status'], 'verified')
+
+    def test_target_value_inventory_exposes_only_observed_ids_names_ranks_and_structure(self):
+        product = fixture_product()
+        props = '[{"id":"mount","value":"left"}]'
+        for row in product['skuList']:
+            if row['saleAttrs'][0]['attrValues'] == 'V9':
+                row['saleAttrs'][0]['templateSkuProps'] = props
+        result = target_sale_values(product, 802)
+        self.assertEqual(result['status'], 'verified')
+        config_axis, plug_axis = result['axes']
+        self.assertEqual((config_axis['dimension'], config_axis['attrId'], config_axis['name']),
+                         (1, '51', 'Configuration'))
+        self.assertEqual(config_axis['orderedValueIds'], ['V9', 'V2', 'V7', 'V4'])
+        self.assertEqual([(v['valueId'], v['displayName'], v['attrValuesSeqNo']) for v in config_axis['values']], VALUES)
+        self.assertEqual(config_axis['values'][0]['templateSkuProps'], [{'id': 'mount', 'value': 'left'}])
+        self.assertEqual(plug_axis['orderedValueIds'], ['P1', 'P2'])
+        self.assertEqual(target_sale_values(product, 803)['axes'], [])
+
+    def test_ambiguous_values_remain_visible_without_claiming_a_display_order(self):
+        for field, value in [('attrValuesSeqNo', None), ('attrValues', None), ('attrValueAlias', 'Orbit')]:
+            with self.subTest(field=field):
+                product = fixture_product()
+                for row in product['skuList']:
+                    attr = row['saleAttrs'][0]
+                    if attr['attrValues'] == 'V7':
+                        attr[field] = value
+                result = target_sale_values(product, 802)
+                config_axis, plug_axis = result['axes']
+                self.assertEqual(result['status'], 'needs-evidence')
+                self.assertEqual(config_axis['status'], 'needs-evidence')
+                self.assertIsNone(config_axis['orderedValueIds'])
+                self.assertTrue(config_axis['reason'])
+                self.assertEqual(len(config_axis['values']), 4)
+                self.assertEqual(plug_axis['status'], 'verified')
 
     def test_missing_value_unclassified_value_and_wrong_scope_cannot_pass(self):
         rules = config()

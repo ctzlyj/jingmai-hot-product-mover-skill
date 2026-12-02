@@ -1,5 +1,7 @@
 """Check merchant-declared value groups against one verified product's sale order, without writing."""
 from collections import Counter
+from copy import deepcopy
+import json
 from itertools import groupby
 
 from .pop_copy_pairing import _number, _product_id, _shop, sku_rows
@@ -60,6 +62,73 @@ def _axis_ids(rows):
             ids_by_alias.setdefault(axis, {})[attr['attrValueAlias']] = value_id
     return {axis: [ids_by_alias[axis][alias] for alias in values]
             for axis, values in orders.items() if axis not in gaps}, gaps
+
+
+def target_sale_values(target_detail, target_product_id):
+    """Inventory target-local IDs from the same verified detail used for comparison."""
+    pid = str(target_product_id)
+    result = {'targetProductId': pid, 'status': 'needs-evidence', 'axes': []}
+    try:
+        rows = sku_rows(target_detail, _id(target_product_id))
+        orders, gaps = _axis_ids(rows)
+        observations = {}
+        names = {}
+        for row in rows.values():
+            attrs = row.get('saleAttrs') or []
+            for attr in attrs:
+                dim = attr.get('indexId') or attr.get('dim') or (1 if len(attrs) == 1 else None)
+                axis = (_number(dim, True), str(attr.get('attrId') or ''))
+                if not axis[0] or not axis[1]:
+                    continue
+                name = attr.get('attrName')
+                if isinstance(name, str) and name.strip():
+                    names.setdefault(axis, set()).add(name)
+                try:
+                    value_id = _id(attr.get('attrValues'))
+                except ValueError:
+                    value_id = None
+                record = {'valueId': value_id, 'displayName': attr.get('attrValueAlias'),
+                          'attrValuesSeqNo': attr.get('attrValuesSeqNo')}
+                props = attr.get('templateSkuProps')
+                if props:
+                    if isinstance(props, str):
+                        try:
+                            props = json.loads(props)
+                        except ValueError:
+                            props = None
+                    if isinstance(props, list):
+                        record['templateSkuProps'] = deepcopy(props)
+                # Preserve distinct observations in ambiguous cases rather than overwriting a conflicting value.
+                fingerprint = json.dumps(record, sort_keys=True, ensure_ascii=False)
+                observations.setdefault(axis, {})[fingerprint] = record
+        for axis, records in sorted(observations.items()):
+            axis_names = names.get(axis, set())
+            reason = gaps.get(axis) or gaps.get(None)
+            if len(axis_names) != 1:
+                reason = reason or '目标维度名称不唯一或缺失'
+            order = None if reason else orders.get(axis)
+            values = list(records.values())
+            entry = {'dimension': axis[0], 'attrId': axis[1], 'name': next(iter(axis_names)) if len(axis_names) == 1 else None,
+                     'status': 'needs-evidence', 'orderedValueIds': order, 'values': values}
+            if order is None:
+                entry['reason'] = reason or '该销售维度的值顺序尚未取得'
+            else:
+                by_id = {}
+                for record in values:
+                    key = record['valueId']
+                    if key not in by_id or 'templateSkuProps' in record:
+                        by_id[key] = record
+                entry.update(status='verified', values=[by_id[key] for key in order])
+            result['axes'].append(entry)
+        if None in gaps:
+            result['reason'] = gaps[None]
+        elif not observations:
+            result['reason'] = '目标商品没有可辨认的销售维度'
+        elif all(axis['status'] == 'verified' for axis in result['axes']):
+            result['status'] = 'verified'
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
+        result['reason'] = str(error)
+    return result
 
 
 def _check_rule(rule, orders, gaps):
