@@ -12,13 +12,17 @@ def observed_order(rows):
     aliases = {}
     structures = {}
     coordinates = {}
+    gaps = {}
+    unranked = {}
     for sid, row in rows.items():
         specs = _specs(row)
         if specs is None or (not specs and len(rows) > 1):
-            raise ValueError(f'SKU {sid} 销售维度不完整，需回读原规格及其排序')
+            gaps[None] = f'SKU {sid} 销售维度不完整，需回读原规格及其排序'
+            continue
         attrs = {str(a['attrId']): a for a in row['saleAttrs']}
         if len(attrs) != len(specs):
-            raise ValueError(f'SKU {sid} 不同销售维度使用同一属性编号，需核对完整规格')
+            gaps[None] = f'SKU {sid} 不同销售维度使用同一属性编号，需核对完整规格'
+            continue
         point = {}
         for spec in specs:
             axis = (spec['dimension'], spec['attrId'])
@@ -26,38 +30,47 @@ def observed_order(rows):
             raw = attrs[axis[1]]
             rank = _number(raw.get('attrValuesSeqNo'), True)
             if rank is None:
-                raise ValueError(f'SKU {sid} 的销售属性 {axis[1]} 缺少有效排序 attrValuesSeqNo')
-            if positions[axis].setdefault(alias, rank) != rank:
-                raise ValueError(f'销售属性 {axis[1]} 同一规格值的排序回执冲突')
+                unranked[axis] = sid
+                if raw.get('attrValuesSeqNo') not in (None, ''):
+                    gaps[axis] = f'SKU {sid} 的销售属性 {axis[1]} 排序回执无效'
+            earlier = positions[axis].setdefault(alias, rank)
+            if earlier is None:
+                positions[axis][alias] = rank
+            elif rank is not None and earlier != rank:
+                gaps[axis] = f'销售属性 {axis[1]} 同一规格值的排序回执冲突'
             # The receiving editor allocates new value IDs. Inside one shop its original
             # IDs and structured selections must still identify the same value uniquely.
             if raw.get('attrValues') not in (None, ''):
                 value_id = str(raw['attrValues'])
                 if (value_ids.setdefault((axis, alias), value_id) != value_id or
                         aliases.setdefault((axis, value_id), alias) != alias):
-                    raise ValueError(f'销售属性 {axis[1]} 的值编号和显示名称不能一一对应')
+                    gaps[axis] = f'销售属性 {axis[1]} 的值编号和显示名称不能一一对应'
             if spec.get('templateSkuProps'):
                 signature = _spec_signature([spec])
                 if signature is None or structures.setdefault((axis, alias), signature) != signature:
-                    raise ValueError(f'销售属性 {axis[1]} 同名规格的结构化分项不能唯一对应')
+                    gaps[axis] = f'销售属性 {axis[1]} 同名规格的结构化分项不能唯一对应'
             point[axis] = alias
         coordinates[sid] = point
-    axes = sorted(positions)
     for sid, point in coordinates.items():
-        if point.keys() != positions.keys():
-            raise ValueError(f'SKU {sid} 销售维度与同商品其他规格不一致，需核对完整规格')
+        for absent in positions.keys() - point.keys():
+            gaps[absent] = f'SKU {sid} 缺少销售属性 {absent[1]}，需核对完整规格'
     orders = {}
-    for axis in axes:
+    for axis in sorted(positions):
         ranks = positions[axis]
-        if len(set(ranks.values())) != len(ranks):
-            raise ValueError(f'销售属性 {axis[1]} 的不同规格值共用同一位次，需核对原排序')
-        orders[axis] = sorted(ranks, key=ranks.get)
-    return orders, coordinates
+        if axis in unranked and len(ranks) > 1:
+            gaps[axis] = f'SKU {unranked[axis]} 的销售属性 {axis[1]} 缺少有效排序 attrValuesSeqNo'
+        elif len(set(ranks.values())) != len(ranks):
+            gaps[axis] = f'销售属性 {axis[1]} 的不同规格值共用同一位次，需核对原排序'
+        if axis not in gaps:
+            orders[axis] = sorted(ranks, key=ranks.get)
+    return orders, coordinates, gaps
 
 
 def publication_rows(rows):
     """Introduce the next value on every axis before any later value, moving entire SKU rows."""
-    orders, points = observed_order(rows)
+    orders, points, gaps = observed_order(rows)
+    if gaps:
+        raise ValueError('；'.join(gaps.values()))
     axes = list(orders)
     ranks = {axis: {value: i for i, value in enumerate(order)} for axis, order in orders.items()}
     # A sparse matrix may require a different row to introduce an axis value first.
@@ -90,21 +103,21 @@ def publication_rows(rows):
 
 
 def compare_orders(source_rows, target_rows):
-    results = {}
-    gaps = {}
-    for side, rows in (('source', source_rows), ('target', target_rows)):
-        try:
-            results[side], _ = observed_order(rows)
-        except ValueError as error:
-            gaps[side] = str(error)
-    if gaps:
-        return [{'field': 'saleValueOrder', 'status': 'needs-evidence', 'source': gaps.get('source'),
-                 'target': gaps.get('target')}]
-    left, right = results['source'], results['target']
+    left, _, left_gaps = observed_order(source_rows)
+    right, _, right_gaps = observed_order(target_rows)
     checks = []
-    for dim, attr_id in sorted(left.keys() | right.keys()):
+    axes = (left.keys() | right.keys() | left_gaps.keys() | right_gaps.keys()) - {None}
+    if None in left_gaps or None in right_gaps:
+        checks.append({'field': 'saleValueOrder', 'status': 'needs-evidence',
+                       'source': left_gaps.get(None), 'target': right_gaps.get(None)})
+    for dim, attr_id in sorted(axes):
         axis = (dim, attr_id)
         expected, actual = left.get(axis), right.get(axis)
-        checks.append({'field': f'saleValueOrder.{dim}.{attr_id}', 'source': expected, 'target': actual,
-                       'status': 'verified' if expected == actual else 'different'})
+        check = {'field': f'saleValueOrder.{dim}.{attr_id}', 'source': expected, 'target': actual,
+                 'status': 'verified' if expected == actual else 'different'}
+        for side, gaps in (('source', left_gaps), ('target', right_gaps)):
+            if axis in gaps or None in gaps:
+                check[side + 'EvidenceGap'] = gaps.get(axis) or gaps[None]
+                check['status'] = 'needs-evidence'
+        checks.append(check)
     return checks

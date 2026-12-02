@@ -52,7 +52,7 @@ class ValueOrderTests(unittest.TestCase):
                     repeated['templateSkuProps'] = [{'id': 'width', 'value': '3'}]
                 with self.assertRaises(ValueError):
                     publication_rows(target)
-                self.assertEqual(compare_orders(source, target)[0]['status'], 'needs-evidence')
+                self.assertIn('needs-evidence', [check['status'] for check in compare_orders(source, target)])
 
     def test_renumbering_value_ids_and_gaps_between_ranks_do_not_change_relative_order(self):
         source = matrix([('41', 1, 0), ('19', 0, 1), ('28', 0, 0)])
@@ -61,4 +61,11 @@ class ValueOrderTests(unittest.TestCase):
             for axis in row['saleAttrs']:
                 axis['attrValues'] = 'other-shop-' + axis['attrValues']
                 axis['attrValuesSeqNo'] = (axis['attrValuesSeqNo'] + 1) * 8
+        self.assertEqual([c['status'] for c in compare_orders(source, target)], ['verified', 'verified'])
+
+    def test_a_single_value_has_no_relative_position_to_prove(self):
+        source = matrix([('41', 0, 0), ('19', 0, 1)])
+        target = copy.deepcopy(source)
+        for row in target.values():
+            row['saleAttrs'][0].pop('attrValuesSeqNo')
         self.assertEqual([c['status'] for c in compare_orders(source, target)], ['verified', 'verified'])
