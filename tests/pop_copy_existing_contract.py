@@ -51,6 +51,11 @@ def sample(case):
             for group in detail["material"]["mainImages"]:
                 group["imageInfoList"][0]["imgUrl"] = "jfs/target-only/" + group["uuid"] + ".jpg"
         for row in detail["skuList"]:
+            if case == "alias-rewritten":
+                attr = row["saleAttrs"][0]
+                attr["templateSkuProps"] = [{"id": "finish", "value": attr["attrValueAlias"]}]
+                if not source and attr["attrValueAlias"] == "Walnut":
+                    attr["attrValueAlias"] = "Walnut (display alias)"
             if not source:
                 row["logo"] = "jfs/target-edited/" + str(row["skuId"]) + ".jpg"
                 if case == "match" and row["skuId"] == 806:
@@ -60,6 +65,17 @@ def sample(case):
                 extra = deepcopy(row)
                 extra["skuId"] = 888
                 detail["skuList"].append(extra)
+        if case in ("sparse", "sparse-blocked"):
+            points = [(41, 0, 2), (18, 1, 1), (96, 1, 0), (57, 0, 0)] if case == "sparse" else [(31, 0, 1), (21, 1, 0)]
+            template = detail["skuList"][0]
+            detail["skuList"] = []
+            for num, x, y in points:
+                row = deepcopy(template)
+                row["skuId"] = num if source else 100 + num
+                for dim, rank in enumerate((x, y)):
+                    row["saleAttrs"][dim].update(attrValueAlias=f"Choice {rank}", attrValues=f"{shop}-{dim}-{rank}",
+                                                 attrValuesSeqNo=10 + rank)
+                detail["skuList"].append(row)
         if case in ("before-addition", "after-addition", "missing-interior", "grouped", "unclassified"):
             template = detail["skuList"][0]
             detail["skuList"] = []
@@ -169,6 +185,7 @@ def run(root, prefix=None, merchant_root=None):
         assert not row["targetSkuId"] and not row["targetUrl"]
         missing, rows = compare("before-addition")
         assert missing["matchedSkuCount"] == 6 and len(rows) == 32
+        assert missing["skuCountShortfall"] == missing["confirmedAbsentSourceSkuCount"] == 26
         assert [int(r["sourceSkuId"]) for r in rows] == list(range(1000, 1032))
         assert all(r["sourceUrl"] and not r["targetUrl"] and not r["targetSkuId"] for r in rows[6:])
         interior, _ = compare("missing-interior")
@@ -182,6 +199,15 @@ def run(root, prefix=None, merchant_root=None):
                    r["stockServiceStatus"] == "needs-evidence" for r in rows[6:])
         gap, rows = compare("source-missing-order")
         assert gap["skuLinkOrder"]["status"] == "needs-evidence" and all(not r["sourceOrder"] for r in rows)
+        sparse, rows = compare("sparse")
+        assert sparse["skuLinkOrder"]["status"] == "source-sale-value-order"
+        assert [r["sourceSkuId"] for r in rows] == ["57", "96", "18", "41"]
+        blocked, rows = compare("sparse-blocked")
+        assert blocked["skuLinkOrder"]["status"] == "needs-evidence" and all(not r["sourceOrder"] for r in rows)
+        renamed, rows = compare("alias-rewritten")
+        assert renamed["status"] == "needs-evidence" and renamed["skuCountShortfall"] == renamed["confirmedAbsentSourceSkuCount"] == 0
+        assert renamed["unmatchedSourceSkuCount"] == renamed["unmatchedTargetSkuCount"] == 2
+        assert sum(r["pairStatus"] == "unverified" and not r["targetUrl"] for r in rows) == 2
         # One classification is continuous while another on the same axis is interleaved.
         def rule(name, key):
             groups = [{"label": str(label), "valueIds": [str(1200 + n) for n in range(32) if key(n) == label]}

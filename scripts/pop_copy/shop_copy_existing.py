@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from . import pop_copy_pairing as pairing
 from .safety import SafetyError, atomic_json, read_json, safe_join
-from .sale_value_order import compare_orders, observed_order
+from .sale_value_order import compare_orders, observed_order, publication_rows
 from .state import merchant_home
 
 
@@ -55,21 +55,22 @@ def _read_side(entry, config, profile, product_id, selected_sku):
 
 
 def _source_order(rows):
-    orders, coordinates, gaps = observed_order(rows)
-    points = [tuple(sorted(point.items())) for point in coordinates.values()]
-    if len(set(points)) < len(points):
-        gaps[None] = '多个源 SKU 占用相同销售维度坐标，无法核定逐行位次'
-    if gaps:
+    try:
+        ids = publication_rows(rows)
+        _, coordinates, _ = observed_order(rows)
+        points = [tuple(sorted(point.items())) for point in coordinates.values()]
+        if len(set(points)) < len(points):
+            raise ValueError('多个源 SKU 占用相同销售维度坐标，无法核定逐行位次')
+    except ValueError as error:
         # Provide an inventory, with no ordinal, even when the original editor order cannot be proved.
-        return sorted(rows, key=int), {'status': 'needs-evidence', 'reasons': list(gaps.values())}
-    ranks = {axis: {value: n for n, value in enumerate(values)} for axis, values in orders.items()}
-    ids = sorted(rows, key=lambda sid: tuple(ranks[a][coordinates[sid][a]] for a in orders))
+        return sorted(rows, key=int), {'status': 'needs-evidence', 'reasons': [str(error)]}
     return ids, {'status': 'source-sale-value-order', 'scope': 'all-source-skus'}
 
 
 def _axis_checks(source, target):
     checks = compare_orders(source, target)
     for check in checks:
+        check['comparisonBasis'] = 'exact-observed-display-values'
         left, right = check['source'], check['target']
         if not isinstance(left, list) or not isinstance(right, list) or check['status'] == 'needs-evidence':
             check['commonRelativeOrder'] = 'needs-evidence'
@@ -155,9 +156,16 @@ def run(args, entry):
                  target_stocks, pairs) for n, s in enumerate(source_ids, 1)]
     source_images = _first_images(left, source)
     target_images = _first_images(right, target)
+    unmatched_targets = sorted(set(target) - set(pairs['pairs'].values()), key=int)
     for row in rows:
         row.update(sourceProductId=sid, targetProductId=tid, sourceFirstImage=source_images.get(row['sourceSkuId']),
                    targetFirstImage=target_images.get(row['targetSkuId']))
+        if row['targetSkuId']:
+            row['pairStatus'] = 'matched'
+        elif not unmatched_targets and row['pairReason'] == 'no-exact-target-specifications':
+            row['pairStatus'] = 'absent-from-target-readback'
+        else:
+            row['pairStatus'] = 'unverified'
     checks = _axis_checks(source, target)
     counts = {field: dict(Counter(row[field] for row in rows)) for field in
               ('merchantSkuStatus', 'priceStatus', 'detailStockStatus', 'stockServiceStatus')}
@@ -167,7 +175,7 @@ def run(args, entry):
         statuses.add('needs-evidence')
     if matched != len(source) or matched != len(target):
         statuses.add('different')
-    if any(reason != 'no-exact-target-specifications' for reason in pairs['reasons'].values()):
+    if any(row['pairStatus'] == 'unverified' for row in rows):
         statuses.add('needs-evidence')
     grouping_report = {'status': 'not-requested'}
     if grouping is not None:
@@ -182,6 +190,8 @@ def run(args, entry):
               'sourceProductName': left['productInfo'].get('productName'), 'targetProductName': right['productInfo'].get('productName'),
               'sourceSelectedSkuId': args.source_sku_id, 'targetSelectedSkuId': args.target_sku_id,
               'sourceSkuCount': len(source), 'targetSkuCount': len(target), 'matchedSkuCount': matched,
+              'skuCountShortfall': max(0, len(source) - len(target)),
+              'confirmedAbsentSourceSkuCount': sum(row['pairStatus'] == 'absent-from-target-readback' for row in rows),
               'unmatchedSourceSkuCount': len(source) - matched, 'unmatchedTargetSkuCount': len(target) - matched,
               'readbackView': 'seller-product-detail', 'consumerPageStatus': 'unchecked', 'buyerPurchaseStatus': 'unverified',
               'stockEvidence': {'detailStock': 'skuList[].stockNum', 'serviceStock': 'GET /rest/sp-product/v0/sku-stocks'},
@@ -196,6 +206,5 @@ def run(args, entry):
         writer.writerows({k: _csv_value(v) for k, v in row.items()} for row in rows)
     report_file = out / 'comparison.json'
     report.update(csvFile=str(csv_file), reportFile=str(report_file))
-    unmatched_targets = sorted(set(target) - set(pairs['pairs'].values()), key=int)
     atomic_json(report_file, {**report, 'rows': rows, 'unmatchedTargetSkuIds': unmatched_targets})
     return report
