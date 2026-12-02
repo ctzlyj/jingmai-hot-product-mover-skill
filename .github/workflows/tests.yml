@@ -18,3 +18,4 @@ jobs:
       - run: python -B tests/pop_photo_sample_contract.py
       - run: python -B tests/pop_listing_eligibility_contract.py
       - run: python -B tests/pop_copy_sku_order_contract.py
+      - run: python -B tests/pop_copy_existing_contract.py
