@@ -11,7 +11,27 @@ python scripts/jd_product_pipeline.py shop-copy copy-materials --source-profile 
 
 `copy-short-titles` 接受两侧与上例相同的身份参数和一个目标 SPU。采销端从同一安装根的 `jd-material-pop` 读取平台模板；源码分开存放时传 `--materials-root <该 Skill 目录>`。本机回执区分已匹配、来源为空、目标已保留和待补的 SKU。输出工作表供信息分模块在目标店授权下导入并回读，准备工作表时平台写入数为 0。
 
-## 同一问题只修一处
+## 核对两个已有商品
+
+只有历史工作目录、没有现行冻结任务时，先按客户给的店铺、原回执或链接核实这次所指的两个 SPU。链接上的 SKU 属于哪个 SPU，要用店铺商品详情验证。相同标题、相似数量和同源的另一个目标仅是候选；两个对应关系仍有歧义时保留候选并询问。已确认的配对可直接运行。原链接给了具体 SKU 时传对应参数，读到的商品必须包含它。
+
+```text
+python scripts/jd_product_pipeline.py shop-copy compare-existing --source-config source.json --source-profile SOURCE --source-product-id 701 --source-sku-id 907 --target-config target.json --target-profile TARGET --target-product-id 802 --target-sku-id 808 --csv comparison.csv
+```
+
+CSV 可省略，入口在本机回执目录自动保存 CSV 和 JSON。从 JSON 读取两侧店铺、商品 ID、商品名、规格数、成功匹配数及未匹配数。CSV 的每一行代表一个源 SKU，按源销售维度及各值的 `attrValuesSeqNo` 排列。缺少源排序证据时保留各行，留空显示位次；同规格重复、字段不齐或目标缺 SKU 时留空目标 SKU/链接并列出原因。规格组合作为配对依据，货号、价格、库存和 SKU 编号都可以不同。后台两维分别对照；每一维列出缺值、多值、共有值相对先后，避免把删去一个值产生的整段位移计作多个调序问题。
+
+逐行保留商家 SKU 编码、京东价、详情 `stockNum` 和独立库存服务值。详情 0 是已观察数值，服务字段空白表示库存服务尚缺回执。表中附两侧当前 SKU logo 和可确认归属的主图第 1 图位；核对目标图是否换绑，需要同一目标 SKU 的先前图位与当前回读。买家页所见另行实测。
+
+“同配置靠在一起，并把某属性两大组分别集中”需要逐条核对。将商家明确的规则、标签和目标属性值 ID 构成 JSON，交给 `--grouping-file`。同一轴可写多条规则，每条完整覆盖该商品该轴的目标值；按回读的相对位次检查每组连续性。未分到组的值保留为待核，不按类目名或关键词猜。下例中的目标身份和分组均为合成示例。
+
+```json
+{"targetShopId":"12","targetVenderId":"112","targetProductId":"802","rules":[{"name":"包装","dimension":1,"attrId":"51","groups":[{"label":"单件","valueIds":["v1","v3"]},{"label":"套装","valueIds":["v2","v4"]}]},{"name":"安装方式","dimension":1,"attrId":"51","groups":[{"label":"壁挂","valueIds":["v1","v2"]},{"label":"桌面","valueIds":["v3","v4"]}]}]}
+```
+
+商家问原因、要对照表或要求核查整批时，把已确认的每对商品各核一次。原任务的历史写入授权只说明此前做过什么，本轮修改的商品、字段与顺序以当前交办为准。缺件、零库存或分组不符在此次报告里逐条列明。用 `python tests/pop_copy_existing_contract.py` 重跑上述只读入口，支持 `--merchant-root` 和 `--entry-json`。
+
+## 原样复刻
 
 已授权的两家店需要整品原样复刻时，从 `shop-copy freeze` 取得原店的 SKU、规格组合及各属性值的 `attrValuesSeqNo`。旧采集文件若只剩规格文字，回原店取这份证据。`prepare` 按源属性位次安排完整 SKU 行，各行保留自己的价格、库存、货号和图组。多个 SKU 可合法共用同一商家编码。
 
