@@ -11,7 +11,35 @@ python scripts/jd_product_pipeline.py shop-copy copy-materials --source-profile 
 
 `copy-short-titles` 接受两侧与上例相同的身份参数和一个目标 SPU。采销端从同一安装根的 `jd-material-pop` 读取平台模板；源码分开存放时传 `--materials-root <该 Skill 目录>`。本机回执区分已匹配、来源为空、目标已保留和待补的 SKU。输出工作表供信息分模块在目标店授权下导入并回读，准备工作表时平台写入数为 0。
 
-## 同一问题只修一处
+## 核对两个已有商品
+
+只有历史工作目录、没有现行冻结任务时，先按客户给的店铺、原回执或链接核实这次所指的两个 SPU。链接上的 SKU 属于哪个 SPU，要用店铺商品详情验证。相同标题、相似数量和同源的另一个目标仅是候选；两个对应关系仍有歧义时保留候选并询问。已确认的配对可直接运行。原链接给了具体 SKU 时传对应参数，读到的商品必须包含它。
+
+```text
+python scripts/jd_product_pipeline.py shop-copy compare-existing --source-config source.json --source-profile SOURCE --source-product-id 701 --source-sku-id 907 --target-config target.json --target-profile TARGET --target-product-id 802 --target-sku-id 808 --csv comparison.csv
+```
+
+CSV 可省略，入口在本机回执目录自动保存 CSV 和 JSON。从 JSON 读取两侧店铺、商品 ID、商品名、规格数、成功匹配数及未匹配数。CSV 的每一行代表一个源 SKU，按源销售维度及各值的 `attrValuesSeqNo` 排列。缺少源排序证据时保留各行，留空显示位次；同规格重复、字段不齐或目标缺 SKU 时留空目标 SKU/链接并列出原因。规格组合作为配对依据，货号、价格、库存和 SKU 编号都可以不同。后台两维分别对照；每一维列出缺值、多值、共有值相对先后，避免把删去一个值产生的整段位移计作多个调序问题。
+
+只读核查沿用原样复刻处理稀疏 SKU 的同一排序算法。现存组合无法同时呈现各维度先后时，保留所有行，逐行位次留空。结构化规格的显示别名可能被改写：两店数量差额可以直接计数，单条漏规格则须有独立配对证据。尚有目标 SKU 无法归属时，无法配对的源行标为 `unverified`；该行无目标链接。若所有目标 SKU 都已唯一对应到其他源行，余下完整且无同规格的源行标为 `absent-from-target-readback`。逐轴缺值、多值表示当前后台显示文字的集合差异。
+
+逐行保留商家 SKU 编码、京东价、详情 `stockNum` 和独立库存服务回执。仓库、门店、当前库存、预留和预定数量在 `sourceServiceRows` / `targetServiceRows` 中逐条列出。0 和负数均是可见数值。两店各自读到单条无分区仓（`warehouseId=0`）且回执完整时，比较对应库存。多仓、门店、仓位缺失、同仓重复/冲突、分页不完整或服务部分失败时查看 `ServiceBasis`，跨店汇总留空。已成功查询的其他 SKU 及商品字段可继续核查。表中附两侧当前 SKU logo 和可确认归属的主图第 1 图位；核对目标图是否换绑，需要同一目标 SKU 的先前图位与当前回读。买家页所见另行实测。
+
+“同配置靠在一起，并把某属性两大组分别集中”需要逐条核对。首次普通核查即可从 `targetSaleValues.axes` 读取目标销售轴、值 ID、显示名、位次和已提供的结构化属性。复用该次回读中的 ID，把商家明确的规则和标签构成 JSON，交给 `--grouping-file`。同一轴可写多条规则，每条完整覆盖该商品该轴的目标值；按回读的相对位次检查每组连续性。未分到组的值保留为待核，不按类目名或关键词猜。下例中的目标身份和分组均为合成示例。
+
+```json
+{"targetShopId":"12","targetVenderId":"112","targetProductId":"802","rules":[{"name":"包装","dimension":1,"attrId":"51","groups":[{"label":"单件","valueIds":["v1","v3"]},{"label":"套装","valueIds":["v2","v4"]}]},{"name":"安装方式","dimension":1,"attrId":"51","groups":[{"label":"壁挂","valueIds":["v1","v2"]},{"label":"桌面","valueIds":["v3","v4"]}]}]}
+```
+
+核对目标店之前优化过的首图时，传 `--target-image-baseline <同一安装先前生成的 comparison.json>`。用同一目标店、商品及 SKU 的先前回读分别核当前 logo 和主图组第 1 位。回执附基线 SHA256、观察时间和逐 SKU 的两项差异。新 SKU、旧报告未覆盖的目标或缺图位证据会保留待核。记录变化表示这两次后台读数发生变化，是否来自某次优化或发生串配，要结合该次任务绑定回执核实。
+
+商家问原因、要对照表或要求核查整批时，把已确认的每对商品各核一次。原任务的历史写入授权只说明此前做过什么，本轮修改的商品、字段与顺序以当前交办为准。缺件、零库存或分组不符在此次报告里逐条列明。用 `python tests/pop_copy_existing_contract.py` 重跑上述只读入口，支持 `--merchant-root` 和 `--entry-json`。
+
+## 原样复刻
+
+已授权的两家店需要整品原样复刻时，从 `shop-copy freeze` 取得原店的 SKU、规格组合及各属性值的 `attrValuesSeqNo`。旧采集文件若只剩规格文字，回原店取这份证据。`prepare` 按源属性位次安排完整 SKU 行，各行保留自己的价格、库存、货号和图组。多个 SKU 可合法共用同一商家编码。
+
+回读按两店的规格组合核对 SKU，再分别比较每个销售属性的完整值序列。编号重新分配、位次起点或间隔变化时，核对相对先后。源位次缺失、同名值不能唯一对应或稀疏组合无法同时保住各维顺序时，发布候选列出具体缺口。后台回读与买家页展示分别验收。用 `python tests/pop_copy_sku_order_contract.py` 在本机跑合成样例。
 
 逐规格关联、素材迁移和短标题比对以本仓 `scripts/pop_copy/` 为源，店铺授权和 CLI 由当前宿主提供。初始实现取自商家版 `1c68ab954dc77fff30054f2c0a32273acdcf02d8`。业务变更先在本仓复现，修逻辑并补 `tests/test_copy_materials.py` 或 `tests/pop_copy_contract.py`。用完整 Git 提交和文件哈希同步到两版候选，分别从常规入口运行再发布。需要平台、宿主或真人的验收单独记录。
 

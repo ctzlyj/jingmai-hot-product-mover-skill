@@ -15,6 +15,7 @@ import matrix_listing as matrix
 from . import owned_product_copy as copy
 from .safety import atomic_json, file_sha, read_json, safe_join
 from .shop_copy_delivery import capture_freight
+from .sale_value_order import publication_rows
 from .state import FileLock, merchant_home
 
 
@@ -740,8 +741,15 @@ def compare(root, folder, frozen, target, args):
                   platformStatus={k:info[k] for k in ('productStatus','productStatusNew') if k in info},
                   readbackView='application' if args.apply_id else 'product',
                   consumerPageStatus='unchecked',buyerPurchaseStatus='unverified',readGaps=gaps)
-    report['skuLinks'] = [{'sourceSkuId':s,'targetSkuId':t,'sourceUrl':'https://item.jd.com/'+s+'.html',
-                           'targetUrl':'https://item.jd.com/'+t+'.html'} for s,t in report['skuPairs'].items()]
+    pairs = report['skuPairs']
+    try:
+        source_order = publication_rows(copy.sku_rows(frozen['sourceDetail'],frozen['sourceProductId']))
+        report['skuLinkOrder'] = {'status':'source-sale-value-order','scope':'matched-skus'}
+    except ValueError as error:
+        source_order = pairs
+        report['skuLinkOrder'] = {'status':'needs-evidence','scope':'matched-skus','reason':str(error)}
+    report['skuLinks'] = [{'sourceSkuId':s,'targetSkuId':pairs[s],'sourceUrl':'https://item.jd.com/'+s+'.html',
+                           'targetUrl':'https://item.jd.com/'+pairs[s]+'.html'} for s in source_order if s in pairs]
     if report['status']=='verified':
         report['status']='compared-fields-match'
     report['readbackScope'] = 'single-product'
@@ -781,7 +789,7 @@ def compare(root, folder, frozen, target, args):
             **{k:report[k] for k in ('latestProductReview',) if k in report},
             'rejection':report.get('rejection'),'buyerEvidence':'本次核对的是后台商品和库存。买家在特定地区、规格或预售条件下能否下单，需对应前台证据。',
             'merchantCodeCoverage':report.get('merchantCodeCoverage'), 'matchedSkuCount':len(report['skuPairs']),
-            'checkCounts':counts,'skuLinkCount':len(report['skuLinks']),'skuLinks':report['skuLinks'][:3],
+            'checkCounts':counts,'skuLinkOrder':report['skuLinkOrder'],'skuLinkCount':len(report['skuLinks']),'skuLinks':report['skuLinks'][:3],
             'unresolvedFields':[c['field'] for c in checks if c.get('status')!='verified'][:12],
             'firstDifferences':mismatches[:4],
             'reportFile':str(folder/'comparison.json')}
