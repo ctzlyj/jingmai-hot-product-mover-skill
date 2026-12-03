@@ -67,6 +67,9 @@ def _catalogue(rows):
             previous = values[key].setdefault(text, record)
             if previous[1:] != record[1:] or value_id is None:
                 invalid.add((key, text))
+            boxes = axis.get('templateSkuProps') or []
+            if len({str(b['id']) for b in boxes}) != len(boxes):
+                invalid.add((key, text))
             ids[key][value_id].add(text)
             words = _words(text)
             normalized[key][words].add(text)
@@ -104,6 +107,10 @@ def _axis_maps(left, right, history):
             words = _words(text)
             options = target_words.get(key, {}).get(words, set())
             if text in targets.get(key, {}) and targets[key][text][2] == shape:
+                other_origins = from_submitted.get((key, text), set()) - {text} - targets[key].keys()
+                if any(values[key][other][2] == shape and _witnesses_change(other, text, text) for other in other_origins):
+                    possible[key][text] = [text]
+                    continue
                 if (key, text) not in invalid and (key, text) not in target_invalid:
                     mapping[key][text] = {'target': text, 'sourceValueId': lid, 'targetValueId': targets[key][text][1],
                                           'basis': 'exact-display-and-structure'}
@@ -137,6 +144,22 @@ def compare_read_only_aliases(source, target, strict, history):
     maps, possible = _axis_maps(left, right, history)
     pairs = {**strict, 'pairs': dict(strict['pairs']), 'matchedBy': dict(strict['matchedBy']),
              'reasons': dict(strict['reasons']), 'assessments': {}, 'candidateTargetSkuIds': {}}
+    # Some submitted aliases collapse onto an existing literal label. An unpaired source with a confirmed
+    # route to that same complete target tuple makes the apparent literal match ambiguous in this report.
+    for sid, tid in strict['pairs'].items():
+        siblings = left[5].get(left[4].get(sid), ())
+        target_axes = right[0][tid]
+        for other in siblings:
+            evidence = history.get('rows', {}).get(other, {}).get('values', {})
+            if other in strict['pairs'] or not evidence:
+                continue
+            if all(a['value'] == b['value'] or (a['attrId'] in evidence and
+                   _witnesses_change(a['value'], b['value'], evidence[a['attrId']]))
+                   for a, b in zip(left[0][other], target_axes)):
+                del pairs['pairs'][sid]
+                del pairs['matchedBy'][sid]
+                pairs['reasons'][sid] = 'conflicting-historical-display-candidates'
+                break
     used = set(pairs['pairs'].values())
     for sid, axes in left[0].items():
         if sid in pairs['pairs']:

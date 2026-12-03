@@ -30,8 +30,8 @@ def sample(case):
                 else:
                     raw = [f'面层{i + 1}【支架+底座】型：单件', f'{j + 1}.4m*8.6m（范围0.4-0.6m）']
                     target = [published_text(raw[0]), raw[1]]
-                if case == 'collision':
-                    raw[0] = ['甲【宽】', '甲：宽'][i]
+                if case in ('collision', 'literal-collision'):
+                    raw[0] = ['甲【宽】', '甲 宽' if case == 'literal-collision' else '甲：宽'][i]
                     target[0] = '甲 宽'
                 elif case == 'semantic':
                     raw[0] = ['配件 1.5-2.5m', '型号 A-7+B'][i]
@@ -44,7 +44,7 @@ def sample(case):
                     target[0] = '新显示短名'
                 attrs = []
                 for dim, (left, right, rank) in enumerate(zip(raw, target, (i, j)), 1):
-                    local = rank if source or dim != 1 or case != 'collision' else 0
+                    local = rank if source or dim != 1 or case not in ('collision', 'literal-collision') else 0
                     attr = {'dim': dim, 'attrId': str(50 + dim), 'attrName': ('表面', '规格')[dim - 1],
                             'attrValueAlias': left if source else right, 'attrValues': str((1000 if source else 5000) + dim * 100 + local),
                             'attrValuesSeqNo': (ni - rank if case == 'kit-reordered' and dim == 1 and not source else local + 1)}
@@ -60,8 +60,11 @@ def sample(case):
                              'outerId': 'SHARED' if ni == 2 else f'MIG-{n}', 'priceInfo': {'jdPrice': '7.30'},
                              'stockNum': 0, 'skuEnableStatus': 1})
         blob['detail']['skuList'] = rows[::2] + rows[1::2] if source else list(reversed(rows))
+        if case == 'literal-collision' and not source:
+            blob['detail']['skuList'] = rows[2:]
         blob['detail']['material'] = {}
-        blob['service'] = [{'productId': pid, 'skuId': r['skuId'], 'stockNum': 0, 'warehouseId': 0} for r in rows]
+        blob['service'] = [{'productId': pid, 'skuId': r['skuId'], 'stockNum': 0, 'warehouseId': 0}
+                           for r in blob['detail']['skuList']]
     return payload, pairs
 
 
@@ -75,6 +78,11 @@ def exercise(call, state, tool, baseline):
             configs = [json.loads((state / (name + '.json')).read_text())['store'] for name in ('source', 'target')]
             source_detail = payload['fixture-source']['detail']
             archived_target = deepcopy(payload['fixture-target']['detail'])
+            if case == 'literal-collision':
+                # The current target lost two rows after the original four-row publication.
+                for row in deepcopy(archived_target['skuList']):
+                    row['skuId'] += 14
+                    archived_target['skuList'].append(row)
             raw_by_target = {pairs[str(r['skuId'])]: r['saleAttrs'] for r in source_detail['skuList']}
             for row in archived_target['skuList']:
                 for sent, original in zip(row['saleAttrs'], raw_by_target[str(row['skuId'])]):
@@ -115,15 +123,17 @@ def exercise(call, state, tool, baseline):
     axis = remnant['checks'][0]
     assert axis['status'] == 'needs-evidence' and not axis['missingFromTarget'] and not axis['extraInTarget']
     assert len(axis['unverifiedSourceValues']) == len(axis['unverifiedTargetValues']) == 1
-    for case in ('collision', 'semantic', 'wrong-unit', 'drop-option'):
+    for case in ('collision', 'literal-collision', 'semantic', 'wrong-unit', 'drop-option'):
         report, _ = compare(case, True)
         assert not report['matchedSkuCount'] and all(not r['targetUrl'] for r in report['rows']), case
         assert report['candidateCorroborationCount'] == 0
+        if case == 'literal-collision':
+            assert report['pairAssessments'] == {'ambiguous': 4} and not report['confirmedAbsentSourceSkuCount']
     structured, pairs = compare('structured-official')
     assert structured['matchedSkuCount'] == len(pairs), structured['rows']
     calls = [json.loads(line) for line in (tool / 'calls.jsonl').read_text(encoding='utf8').splitlines()]
     assert all(method == 'GET' for method, _, _, _ in calls)
-    assert len([p for _, url, _, p in calls if url.endswith('/products/{productId}')]) == 2 * 11
+    assert len([p for _, url, _, p in calls if url.endswith('/products/{productId}')]) == 2 * 12
     print(json.dumps({'sourceProducts': [299, 289], 'verifiedRows': 588, 'platformWrites': 0}))
 
 
