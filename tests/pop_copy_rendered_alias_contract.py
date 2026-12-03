@@ -107,6 +107,9 @@ def exercise(call, state, tool, baseline):
     partial, _ = compare('rack-partial', True)
     assert partial['pairAssessments'] == {'evidenced-display-rewrite': 184, 'candidate-only': 115}, partial['pairAssessments']
     assert partial['confirmedAbsentSourceSkuCount'] == 0
+    assert partial['candidateCorroborationCount'] == 115
+    assert all(r['candidateCorroboration'] == 'unique-merchant-code' and r['merchantSkuStatus'] == 'unpaired'
+               for r in partial['rows'] if r['pairAssessment'] == 'candidate-only')
     assert all(not r['targetUrl'] for r in partial['rows'] if r['pairAssessment'] == 'candidate-only')
     remnant, _ = compare('truncated-other', True)
     axis = remnant['checks'][0]
@@ -115,6 +118,7 @@ def exercise(call, state, tool, baseline):
     for case in ('collision', 'semantic', 'wrong-unit', 'drop-option'):
         report, _ = compare(case, True)
         assert not report['matchedSkuCount'] and all(not r['targetUrl'] for r in report['rows']), case
+        assert report['candidateCorroborationCount'] == 0
     structured, pairs = compare('structured-official')
     assert structured['matchedSkuCount'] == len(pairs), structured['rows']
     calls = [json.loads(line) for line in (tool / 'calls.jsonl').read_text(encoding='utf8').splitlines()]

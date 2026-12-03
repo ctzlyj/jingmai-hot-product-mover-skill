@@ -248,6 +248,9 @@ def run(args, entry):
     image_comparison = compare_target_images(args.target_image_baseline, target_shop, tid, observations, merchant_home())
     image_checks = {r['targetSkuId']: r for r in image_comparison['rows']}
     unmatched_targets = sorted(set(target) - set(pairs['pairs'].values()), key=int)
+    codes = [{s: str(r['outerId']) for s, r in side.items()
+              if r.get('outerId') is not None and str(r['outerId']).strip()} for side in (source, target)]
+    source_code_counts, target_code_counts = (Counter(side.values()) for side in codes)
     for row in rows:
         row.update(sourceProductId=sid, targetProductId=tid, sourceFirstImage=source_images.get(row['sourceSkuId']),
                    targetFirstImage=target_images.get(row['targetSkuId']))
@@ -266,6 +269,12 @@ def run(args, entry):
         row['submittedDisplayValues'] = [{'attrId': k, 'value': v} for k, v in submitted.items()]
         if row['pairAssessment'] == 'unverified' and row['pairReason'] in ('source-specifications-not-unique', 'target-specifications-not-unique'):
             row['pairAssessment'] = 'ambiguous'
+        row['candidateCorroboration'] = None
+        candidates = row['candidateTargetSkuIds']
+        if row['pairAssessment'] == 'candidate-only' and len(candidates) == 1:
+            code = codes[0].get(row['sourceSkuId'])
+            if code and code == codes[1].get(candidates[0]) and source_code_counts[code] == target_code_counts[code] == 1:
+                row['candidateCorroboration'] = 'unique-merchant-code'
     checks = _axis_checks(source, target, mapping, possible)
     counts = {field: dict(Counter(row[field] for row in rows)) for field in
               ('merchantSkuStatus', 'priceStatus', 'detailStockStatus', 'stockServiceStatus')}
@@ -295,6 +304,7 @@ def run(args, entry):
               'sourceSkuCount': len(source), 'targetSkuCount': len(target), 'matchedSkuCount': matched,
               'aliasEvidence': {k: v for k, v in history.items() if k != 'rows'},
               'pairingScope': 'read-only-comparison', 'pairAssessments': dict(Counter(r['pairAssessment'] for r in rows)),
+              'candidateCorroborationCount': sum(bool(r['candidateCorroboration']) for r in rows),
               'skuCountShortfall': max(0, len(source) - len(target)),
               'confirmedAbsentSourceSkuCount': sum(row['pairStatus'] == 'absent-from-target-readback' for row in rows),
               'unmatchedSourceSkuCount': len(source) - matched, 'unmatchedTargetSkuCount': len(target) - matched,

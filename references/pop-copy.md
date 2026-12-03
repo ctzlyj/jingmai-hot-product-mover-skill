@@ -43,6 +43,8 @@ CSV 可省略，入口在本机回执目录自动保存 CSV 和 JSON。从 JSON 
 
 结构化销售属性的官方发布说明要求将各个 `templateSkuProps[].value` 用空格串接。比较两侧完整分项、单位、选项和维度，只解释与这条规则或原发送证据一致的显示变化。普通标点替换不通用于所有商品。分组回执 `classificationBasis=declared-value-ids` 说明此次只核查声明过的值组能否连续；分类依据来自商品标签、结构字段或得到确认的本次规则。没有某个关键词的值也可能仍缺分类依据。
 
+若一行只有一个完整规格候选，双方同一非空货号又各自唯一，`candidateCorroboration=unique-merchant-code` 会记录这条后续核查线索。该行继续留在候选，其货号字段状态为未配对，目标链接留空。
+
 用 `python tests/pop_copy_rendered_alias_contract.py` 验证 23×13 与 17×17 两种合成规格矩阵，以及证据不足、标签碰撞、结构单位改变时的回执。
 
 ### 创建草稿与提交
