@@ -8,6 +8,8 @@ import re
 from uuid import uuid4
 
 from . import pop_copy_pairing as pairing
+from .read_only_alias_evidence import load_read_only_alias_evidence
+from .read_only_alias_pairs import amend_order_check, compare_read_only_aliases
 from .safety import SafetyError, atomic_json, read_json, safe_join
 from .sale_group_audit import audit_sale_groups, target_sale_values
 from .sale_value_order import compare_orders, observed_order, publication_rows
@@ -24,6 +26,7 @@ def register(subs):
         parser.add_argument(f'--{side}-sku-id', help='原交办给出的链接 SKU，核对其属于所选商品')
     parser.add_argument('--csv', type=Path, help='保存到指定的新 CSV 文件，默认随 JSON 回执保存')
     parser.add_argument('--grouping-file', type=Path, help='本次商家指定的目标规格分组 JSON')
+    parser.add_argument('--history-dir', type=Path, help='原搬家工作目录，用已受理的发布体核对销售别名')
     parser.add_argument('--target-image-baseline', type=Path, help='同一安装内早先核对该目标商品的 comparison.json')
 
 
@@ -135,7 +138,7 @@ def _source_order(rows):
     return ids, {'status': 'source-sale-value-order', 'scope': 'all-source-skus'}
 
 
-def _axis_checks(source, target):
+def _axis_checks(source, target, mapping, possible):
     checks = compare_orders(source, target)
     for check in checks:
         check['comparisonBasis'] = 'exact-observed-display-values'
@@ -150,6 +153,8 @@ def _axis_checks(source, target):
                      commonSourceOrder=common_source, commonTargetOrder=common_target,
                      commonRelativeOrder=('needs-evidence' if len(common_source) < 2 else
                                           'verified' if common_source == common_target else 'different'))
+        _, dim, aid = check['field'].split('.', 2)
+        amend_order_check(check, (int(dim), aid), mapping, possible)
     return checks
 
 
@@ -188,6 +193,8 @@ def _row(sid, ordinal, source, source_stocks, target, target_stocks, pairs):
     result = {'sourceOrder': ordinal, 'sourceSkuId': sid, 'sourceUrl': f'https://item.jd.com/{sid}.html',
               'specifications': specs, 'targetSkuId': tid, 'targetUrl': f'https://item.jd.com/{tid}.html' if tid else None,
               'pairReason': pairs['matchedBy'].get(sid) or pairs['reasons'][sid]}
+    result.update(targetSpecifications=pairing._specs(target[tid]) if tid else None,
+                  candidateTargetSkuIds=pairs['candidateTargetSkuIds'].get(sid, []))
     for side, values in (('source', left), ('target', right)):
         result.update({side + key: value for key, value in values.items()})
     for field, label in (('MerchantSku', 'merchantSku'), ('Price', 'price'), ('DetailStock', 'detailStock'),
@@ -222,7 +229,15 @@ def run(args, entry):
     target_shop, right, target, target_stocks, target_requests = _read_side(
         entry, args.target_config, args.target_profile, tid, args.target_sku_id)
     frozen = pairing.freeze_copy(source_shop, target_shop, left)  # In memory only; no revision, task, or grant.
-    pairs = pairing.pair_frozen_target_skus(frozen, right)
+    strict = pairing.pair_frozen_target_skus(frozen, right)
+    history = load_read_only_alias_evidence(args.history_dir, frozen, right)
+    source_category = (left['productInfo'].get('categoryDetail') or {}).get('lastCategoryId')
+    target_category = (right['productInfo'].get('categoryDetail') or {}).get('lastCategoryId')
+    if _id(source_category) and str(source_category) == str(target_category):
+        pairs, mapping, possible = compare_read_only_aliases(source, target, strict, history)
+    else:
+        pairs = {**strict, 'assessments': {s: 'exact' for s in strict['pairs']}, 'candidateTargetSkuIds': {}}
+        mapping, possible = {}, {}
     source_ids, order = _source_order(source)
     rows = [_row(s, n if order['status'] == 'source-sale-value-order' else None, source, source_stocks, target,
                  target_stocks, pairs) for n, s in enumerate(source_ids, 1)]
@@ -233,6 +248,9 @@ def run(args, entry):
     image_comparison = compare_target_images(args.target_image_baseline, target_shop, tid, observations, merchant_home())
     image_checks = {r['targetSkuId']: r for r in image_comparison['rows']}
     unmatched_targets = sorted(set(target) - set(pairs['pairs'].values()), key=int)
+    codes = [{s: str(r['outerId']) for s, r in side.items()
+              if r.get('outerId') is not None and str(r['outerId']).strip()} for side in (source, target)]
+    source_code_counts, target_code_counts = (Counter(side.values()) for side in codes)
     for row in rows:
         row.update(sourceProductId=sid, targetProductId=tid, sourceFirstImage=source_images.get(row['sourceSkuId']),
                    targetFirstImage=target_images.get(row['targetSkuId']))
@@ -242,11 +260,22 @@ def run(args, entry):
                    targetFirstImageBaselineStatus=image.get('firstImageStatus', fallback))
         if row['targetSkuId']:
             row['pairStatus'] = 'matched'
-        elif not unmatched_targets and row['pairReason'] == 'no-exact-target-specifications':
+        elif not unmatched_targets and row['pairReason'] == 'no-exact-target-specifications' and not row['candidateTargetSkuIds']:
             row['pairStatus'] = 'absent-from-target-readback'
         else:
             row['pairStatus'] = 'unverified'
-    checks = _axis_checks(source, target)
+        row['pairAssessment'] = pairs['assessments'].get(row['sourceSkuId'], row['pairStatus'])
+        submitted = history['rows'].get(row['sourceSkuId'], {}).get('values', {})
+        row['submittedDisplayValues'] = [{'attrId': k, 'value': v} for k, v in submitted.items()]
+        if row['pairAssessment'] == 'unverified' and row['pairReason'] in ('source-specifications-not-unique', 'target-specifications-not-unique'):
+            row['pairAssessment'] = 'ambiguous'
+        row['candidateCorroboration'] = None
+        candidates = row['candidateTargetSkuIds']
+        if row['pairAssessment'] == 'candidate-only' and len(candidates) == 1:
+            code = codes[0].get(row['sourceSkuId'])
+            if code and code == codes[1].get(candidates[0]) and source_code_counts[code] == target_code_counts[code] == 1:
+                row['candidateCorroboration'] = 'unique-merchant-code'
+    checks = _axis_checks(source, target, mapping, possible)
     counts = {field: dict(Counter(row[field] for row in rows)) for field in
               ('merchantSkuStatus', 'priceStatus', 'detailStockStatus', 'stockServiceStatus')}
     matched = len(pairs['pairs'])
@@ -259,6 +288,8 @@ def run(args, entry):
         statuses.add('different')
     if any(row['pairStatus'] == 'unverified' for row in rows):
         statuses.add('needs-evidence')
+    if any(row['pairAssessment'] == 'evidenced-display-rewrite' for row in rows):
+        statuses.add('different')  # Pair identity does not make the displayed labels identical.
     grouping_report = {'status': 'not-requested'}
     if grouping is not None:
         grouping_report = audit_sale_groups(grouping, target_shop, tid, right)
@@ -271,6 +302,9 @@ def run(args, entry):
               'sourceProductName': left['productInfo'].get('productName'), 'targetProductName': right['productInfo'].get('productName'),
               'sourceSelectedSkuId': args.source_sku_id, 'targetSelectedSkuId': args.target_sku_id,
               'sourceSkuCount': len(source), 'targetSkuCount': len(target), 'matchedSkuCount': matched,
+              'aliasEvidence': {k: v for k, v in history.items() if k != 'rows'},
+              'pairingScope': 'read-only-comparison', 'pairAssessments': dict(Counter(r['pairAssessment'] for r in rows)),
+              'candidateCorroborationCount': sum(bool(r['candidateCorroboration']) for r in rows),
               'skuCountShortfall': max(0, len(source) - len(target)),
               'confirmedAbsentSourceSkuCount': sum(row['pairStatus'] == 'absent-from-target-readback' for row in rows),
               'unmatchedSourceSkuCount': len(source) - matched, 'unmatchedTargetSkuCount': len(target) - matched,
@@ -290,7 +324,15 @@ def run(args, entry):
         writer.writerows({k: _csv_value(v) for k, v in row.items()} for row in rows)
     report_file = out / 'comparison.json'
     report.update(csvFile=str(csv_file), reportFile=str(report_file))
+    target_specs = {t: [{k: a[k] for k in ('dim', 'indexId', 'attrId', 'attrName', 'attrValues', 'attrValueAlias',
+                                            'attrValuesSeqNo', 'templateSkuProps') if k in a}
+                        for a in target[t].get('saleAttrs') or []] if isinstance(target[t].get('saleAttrs'), list) else None
+                    for t in target}
     atomic_json(report_file, {**report, 'rows': rows, 'unmatchedTargetSkuIds': unmatched_targets,
+                              'aliasValueMappings': [{'dimension': dim, 'attrId': aid,
+                                                      'values': [{'source': s, **v} for s, v in items.items()]}
+                                                     for (dim, aid), items in sorted(mapping.items())],
+                              'targetSkuSpecifications': target_specs,
                               'targetImageObservations': observations, 'targetImageComparison': image_comparison,
                               'unmatchedTargetStocks': {s: target_stocks[s] for s in unmatched_targets},
                               'stockServiceRequests': {'source': source_requests, 'target': target_requests}})

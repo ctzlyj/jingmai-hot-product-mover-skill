@@ -161,7 +161,7 @@ def _check_rule(rule, orders, gaps):
 
 def audit_sale_groups(grouping, target_shop, target_product_id, target_detail):
     """Each rule covers every live value on one axis. The group declaration order is immaterial."""
-    result = {'status': 'needs-evidence', 'rules': [], 'platformWrites': 0}
+    result = {'status': 'needs-evidence', 'classificationBasis': 'declared-value-ids', 'rules': [], 'platformWrites': 0}
     try:
         shop = _shop(target_shop)
         pid = _id(target_product_id)
