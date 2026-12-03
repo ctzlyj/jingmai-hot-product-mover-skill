@@ -136,7 +136,7 @@ def sample(case):
     return profiles
 
 
-def run(root, prefix=None, merchant_root=None):
+def run(root, prefix=None, merchant_root=None, *, contract=None):
     import pop_copy_contract as support
     from pop_copy_sku_order_contract import ITEMS, save
 
@@ -173,8 +173,8 @@ def run(root, prefix=None, merchant_root=None):
         save(history / "scope.json", {"sourceProductIds": [str(n) for n in range(701, 709)]})
         before = {p.name: p.read_bytes() for p in history.iterdir()}
 
-        def compare(case, extra=()):
-            save(tool / "case.json", sample(case))
+        def compare(case, extra=(), payload=None):
+            save(tool / "case.json", sample(case) if payload is None else payload)
             dest = state / (case + ".csv")
             call_log = tool / "calls.jsonl"
             offset = call_log.stat().st_size if call_log.exists() else 0
@@ -204,6 +204,10 @@ def run(root, prefix=None, merchant_root=None):
             assert [r["sourceSkuId"] for r in report["rows"]] == [r["sourceSkuId"] for r in rows]
             return report, rows
 
+        if contract is not None:
+            contract(compare, state, tool)
+            assert {p.name: p.read_bytes() for p in history.iterdir()} == before
+            return
         warehouses, rows = compare("stock-locations")
         assert warehouses["matchedSkuCount"] == 4 and len(rows) == 4
         multi, duplicate, negative, store = rows
@@ -308,6 +312,7 @@ def run(root, prefix=None, merchant_root=None):
         save(grouping_file, grouping)
         unclassified, _ = compare("unclassified", ["--grouping-file", str(grouping_file)])
         assert not unclassified["ok"] and unclassified["merchantGrouping"]["status"] == "needs-evidence"
+        assert unclassified["merchantGrouping"]["classificationBasis"] == "declared-value-ids"
         for case in ("wrong-product", "other-shop", "wrong-scope-stock"):
             compare(case)
         compare("repeat-selection", ["--source-product-id", "702"])
