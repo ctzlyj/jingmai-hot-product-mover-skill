@@ -10,6 +10,12 @@ from pop_copy_sku_order_contract import CODES, product
 
 
 class SameShopLayoutTests(unittest.TestCase):
+    def test_unreported_target_rank_is_an_evidence_gap(self):
+        source, target = product(True,'match'), product(False,'missing-order')
+        result=layout.compare(source,target)
+        self.assertEqual(result['matchedSkuCount'],4)
+        self.assertEqual(result['skuOrder']['status'],'needs-evidence')
+
     def test_before_dispatch_checks_both_gallery_channels_and_new_sku_identity(self):
         source=product(True,'match')
         source['material']['rectangleImages']=deepcopy(source['material']['mainImages'])

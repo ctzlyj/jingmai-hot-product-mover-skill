@@ -400,11 +400,13 @@ def compare(expected, target, declared=None):
             fields.append({'field':'SkuPromise','sourceSkuId':sid,'expected':None if a is MISSING else a,
                            'observed':None if b is MISSING else b})
     ranks=compare_orders(left,right)
-    ok=complete and all(a['status']=='verified' for a in ranks)
+    rank_states={r['status'] for r in ranks}
+    order_status=('needs-evidence' if not complete or 'needs-evidence' in rank_states else
+                  'different' if 'different' in rank_states else 'verified')
     for fact in fields:
         fact['status']='needs-evidence' if fact.get('expected') is None or fact.get('observed') is None else 'different'
     field_status='different' if any(f['status']=='different' for f in fields) else 'needs-evidence' if fields or not complete else 'verified'
     return {'gallery':gallery,'productFields':{'status':field_status,'differences':fields},
-            'skuOrder':{'status':'verified' if ok else 'needs-evidence' if not complete else 'different','axes':ranks},
+            'skuOrder':{'status':order_status,'axes':ranks},
             'skuPairs':mapping, 'unpairedReasons':pairs['reasons'], 'sourceSkuOrder':order, 'skuCount':len(right),
             'matchedSkuCount':len(mapping), 'stockEvidence':'product-detail.stockNum'}
