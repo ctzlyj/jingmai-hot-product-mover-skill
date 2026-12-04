@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 if (ROOT / 'scripts/merchant.py').is_file():
     sys.path.insert(0, str(ROOT))
+    sys.path.insert(0, str(ROOT / 'mature/listing/scripts'))
     from heideng_merchant import series_membership as series
     from heideng_merchant.state import FileLock
 else:

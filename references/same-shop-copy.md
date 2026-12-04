@@ -19,6 +19,8 @@ python scripts/jd_product_pipeline.py shop-copy same-shop resume --config shop.j
 
 `verify` 和不带发布确认的 `resume` 核对已签发的目标商品、全部源/目标 SKU、图位、素材与审核，不新建商品或补绑素材。需继续原来已批准的未完成写入，可在 `resume` 传同一 `--approval`、`--confirm PUBLISH_SAME_SHOP_COPY`。源或目标身份不能证明时保留原记录。采销端可用 `--endpoint` 指定本机已认证的京麦窗口；商家端由本店的已登记官方工作台会话承接。
 
+源商品在准备后发生改变时，可在原 `prepare` 命令附 `--refresh`。仅在原创建尚未派发时生成新版本，原正文及其指纹仍可查看。重新核实新指纹后才能发布。已经派发的原单只走 `resume` / `verify`。
+
 ## 仅改变指定图位
 
 如商家明确交办替换已准备好的图片，在 prepare 加 `--image-changes changes.json`。示例只允许在指定源图组的第 2 位放一张本次授权使用的图片空间图片。

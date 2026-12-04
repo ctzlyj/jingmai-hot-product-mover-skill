@@ -16,7 +16,9 @@ def _require(value, message):
 
 
 def _rows(detail):
-    return sku.sku_rows(detail, detail['productInfo']['productId'])
+    rows=sku.sku_rows(detail, detail['productInfo']['productId'])
+    _require(all(re.fullmatch('[1-9][0-9]*',s) for s in rows),'商品回读未给出真实 SKU 编号')
+    return rows
 
 
 def _spec_rows(rows):
@@ -200,15 +202,10 @@ def build(shop, expected, ref):
         if isinstance(html,str):
             for url in owned._Detail(html).images:
                 media[url]={url}
-    schema, missing, follow = owned._prepare_schema(context,ref,media,_delivery(expected,catalog),content=content)
+    schema, missing, follow = owned._prepare_schema(context,ref,media,_delivery(expected,catalog),content=content,same_store=True)
     if missing:
         raise ValueError('；'.join(missing))
     tops={n['componentCode']:n for n in schema}
-    # Retain the native HTML byte-for-byte. This seller already owns its existing content.
-    if 'WareEditor' in tops:
-        for component in tops['WareEditor']['value']:
-            props={p['key']:p for p in component['properties']}
-            props['desc']['value']=content['details']['desc' if props['userAgent']['value']=='pc' else 'mobileDesc']
     _declared_scalars(ref['schema']['componentList'],schema,source,'productInfo.')
     whites=_sku_images(expected,'whiteBackGroundImages',preparing=True) or {}
     spec_images=_sku_images(expected,'ggtImages') or {}
@@ -235,9 +232,11 @@ def build(shop, expected, ref):
                               'properties':owned._properties(imgUrl=spec_images[sid],imgRefId=fresh_uuid)}]})
             else:
                 _require(positions==1, '独立规格图缺少新 SKU 可用的唯一引用组件，不能保证首次发布的规格图归属')
+        _require_components(sku_template.get('childrenComponents') or [],parts)
+    _require_components(ref['schema']['componentList'],schema)
     follow=[f for f in follow if f['action']!='bind-spec-image-after-target-sku-id']
     body={'scene':'pop','schema':json.dumps(schema,ensure_ascii=False,separators=(',',':')),
-          'productApplyDTO':{'categoryDTO':{'lastCategoryId':int(content['categoryId'])}}}
+          'productApplyDTO':{'categoryDTO':{'lastCategoryId':int(content['categoryId'])},'saveActionType':1}}
     verify_body(expected,body)
     return body, follow
 
@@ -249,9 +248,26 @@ def _props(node):
     return out
 
 
+def _require_components(template, actual):
+    def codes(items):
+        for n in items:
+            if not isinstance(n,dict):
+                continue
+            yield n.get('componentCode')
+            if isinstance(n.get('value'),list):
+                yield from codes(n['value'])
+    supplied=set(codes(actual))
+    missing=[n['componentCode'] for n in sku._template_nodes(template) if owned._required(n)
+             and not n.get('readOnly') and n['componentCode'] not in {'img','SKU','detail','SkuId','SpuId'}|supplied]
+    _require(not missing,'原商品未能填写目标模板必填项：'+', '.join(missing))
+
+
 def verify_body(source, body):
     schema = json.loads(body['schema'])
     top={n['componentCode']:n for n in schema}
+    dto=body['productApplyDTO']
+    _require('SpuId' not in top and not dto.get('productId') and not dto.get('applyId') and dto.get('saveActionType')==1,
+             '新建请求不得携带已有商品/申请身份，须使用本次上架动作')
     rows=_rows(source)
     order=_ordered(rows)
     sku_nodes=top['SKUS']['value']
@@ -261,7 +277,7 @@ def verify_body(source, body):
     group_mids, reverse, per_axis, mid_owner = {sku.PUBLIC_GROUP:sku.PUBLIC_GROUP},{}, {}, {}
     for sid,node in zip(order,sku_nodes):
         parts={c['componentCode']:c for c in node['value']}
-        _require(len(parts)==len(node['value']), '同一 SKU 有重复组件')
+        _require('SkuId' not in parts and len(parts)==len(node['value']), '新 SKU 含原编号或重复组件')
         specs=sku._specs(rows[sid])
         sale_nodes=(parts.get('VenderCategoryValue') or {}).get('value',[])
         attrs=[_props(a) for a in sale_nodes]
@@ -272,7 +288,7 @@ def verify_body(source, body):
             mid=a.get('mappingId')
             raw=next(r for r in rows[sid]['saleAttrs'] if str(r['attrId'])==spec['attrId'])
             _require(sale['componentCode']=='sale-prop-'+spec['attrId'] and a.get('attrName')==spec['name']
-                     and str(a.get('attrValuesSeqNo'))==str(raw.get('attrValuesSeqNo')),
+                     and sku._number(a.get('attrValuesSeqNo'),True)==sku._number(raw.get('attrValuesSeqNo'),True),
                      '提交销售属性的编号、名称或值位次不符')
             if spec.get('templateSkuProps'):
                 boxes=json.loads(a['templateSkuProps']) if isinstance(a.get('templateSkuProps'),str) else a.get('templateSkuProps')
@@ -289,14 +305,24 @@ def verify_body(source, body):
         _require(expected_mid and len(images)==len(main['urls']) and all(p.get('imgRefId')==p.get('colorId')==expected_mid
                  and str(p.get('orderSort'))==str(n) and p.get('imgUrl')==u
                  for n,(p,u) in enumerate(zip(images,main['urls']),1)), 'SKU 图片映射/位次/URL与原组不符')
-    actual={}
-    for image in top['WareSkuImg']['value']:
-        p=_props(image)
-        mid=p.get('colorId')
-        _require(mid and mid==p.get('imgRefId'), '商品主图缺明确定义的图组键')
-        actual.setdefault(mid,[]).append((str(p.get('orderSort')),p.get('imgUrl')))
-    expected={group_mids[g['groupId']]:[(str(i),u) for i,u in enumerate(g['urls'],1)] for g in groups.values()}
-    _require(actual==expected,'商品级主图组数量、归属、顺序或位置与 SKU 级正文不一致')
+    for channel, code in (('mainImages','WareSkuImg'),('rectangleImages','LongImg')):
+        actual,expected={},{}
+        for image in (top.get(code) or {}).get('value',[]):
+            p=_props(image)
+            mid=p.get('colorId')
+            _require(mid and mid==p.get('imgRefId'), code+' 缺少明确定义的图组键')
+            actual.setdefault(mid,[]).append((str(p.get('orderSort')),p.get('imgUrl')))
+        for g in (_group_view(source,channel) or {}).values():
+            if g['groupId']==sku.PUBLIC_GROUP:
+                mid=sku.PUBLIC_GROUP
+            else:
+                ids={per_axis[(a['dimension'],a['attrId'],a['value'])] for s in g['sourceSkuIds']
+                     for a in sku._specs(rows[s]) if a['dimension']==1}
+                _require(len(ids)==1,'源图组跨越多个不能共用图组键的目标规格')
+                mid=ids.pop()
+            _require(mid not in expected,'多个源图组被合并')
+            expected[mid]=[(str(i),u) for i,u in enumerate(g['urls'],1)]
+        _require(actual==expected,code+' 图组数量、归属、顺序或位置与原 SKU 不一致')
 
 
 def compare(expected, target, declared=None):
@@ -309,7 +335,8 @@ def compare(expected, target, declared=None):
     differences=[]
     def check(field, a, b):
         if a!=b:
-            differences.append({'field':field,'expected':a,'observed':b})
+            differences.append({'field':field,'expected':a,'observed':b,
+                                'status':'needs-evidence' if field.endswith('.channelReported') or a is None or b is None else 'different'})
     for field in ('mainImages','rectangleImages'):
         a=_group_view(expected,field)
         try:
@@ -341,7 +368,8 @@ def compare(expected, target, declared=None):
             check(field+'.'+sid,a.get(sid),b.get(mapping.get(sid)))
     for sid,tid in mapping.items():
         check('logo.'+sid,left[sid].get('logo'),right[tid].get('logo'))
-    gallery={'status':'needs-evidence' if not complete else 'different' if differences else 'verified',
+    gallery={'status':'needs-evidence' if not complete else 'different' if any(d.get('status','different')=='different' for d in differences)
+             else 'needs-evidence' if differences else 'verified',
              'differences':differences,'scope':'seller-reported-main-rectangle-logo-spec-white',
              'sourceReportedChannels':sorted(k for k in ('mainImages','rectangleImages','whiteBackGroundImages','ggtImages')
                                              if k in (expected.get('material') or {}))}
@@ -373,7 +401,10 @@ def compare(expected, target, declared=None):
                            'observed':None if b is MISSING else b})
     ranks=compare_orders(left,right)
     ok=complete and all(a['status']=='verified' for a in ranks)
-    return {'gallery':gallery,'productFields':{'status':'verified' if complete and not fields else 'different' if fields else 'needs-evidence','differences':fields},
+    for fact in fields:
+        fact['status']='needs-evidence' if fact.get('expected') is None or fact.get('observed') is None else 'different'
+    field_status='different' if any(f['status']=='different' for f in fields) else 'needs-evidence' if fields or not complete else 'verified'
+    return {'gallery':gallery,'productFields':{'status':field_status,'differences':fields},
             'skuOrder':{'status':'verified' if ok else 'needs-evidence' if not complete else 'different','axes':ranks},
             'skuPairs':mapping, 'unpairedReasons':pairs['reasons'], 'sourceSkuOrder':order, 'skuCount':len(right),
             'matchedSkuCount':len(mapping), 'stockEvidence':'product-detail.stockNum'}

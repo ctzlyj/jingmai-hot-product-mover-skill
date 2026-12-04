@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from uuid import uuid4
 from unittest.mock import patch
 
 
@@ -24,8 +25,7 @@ def fake_cli():
     route, method = flag('--url').split('/')[-1], flag('--method')
     params = json.loads(flag('--params')) if '--params' in args else {}
     body = json.loads(Path(flag('--body-file')).read_bytes()) if '--body-file' in args else json.loads(flag('--body')) if '--body' in args else {}
-    with (root/'events.jsonl').open('a',encoding='utf8') as stream:
-        stream.write(json.dumps([method,flag('--url'),params])+'\n')
+    save(root/'events'/(uuid4().hex+'.json'),[method,flag('--url'),params])
     assert flag('--profile')=='fixture-source'
     result = {'success':True}
     if method == 'GET':
@@ -71,6 +71,7 @@ def exercise(root, prefix=None, merchant_root=None):
         home=Path(temp)
         tool=home/'tools/fixture'
         tool.mkdir(parents=True)
+        (tool/'events').mkdir()
         with patch.object(support,'__file__',__file__):
             cli=support.cli_double(tool)
         save(home/'tools/official.json',{'root':'tools/fixture','executable':cli.name,'executableSha256':sha256(cli.read_bytes()).hexdigest()})
@@ -131,7 +132,7 @@ def exercise(root, prefix=None, merchant_root=None):
         assert verified['buyerLink'].endswith('/808.html') and verified['consumerPageStatus']=='unchecked',verified
         run('resume',*common)
         run('publish',*common,*grant)
-        events=[json.loads(s) for s in (tool/'events.jsonl').read_text().splitlines()]
+        events=[json.loads(f.read_bytes()) for f in (tool/'events').glob('*.json')]
         assert sum(m=='POST' and p.endswith('/product-applies') for m,p,_ in events)==1
         tgt['material']['mainImages'][0]['imageInfoList'].append({'orderSort':3,'imgUrl':'jfs/fixture/unapproved.jpg'})
         save(file,fixture)
@@ -161,7 +162,8 @@ def exercise(root, prefix=None, merchant_root=None):
         assert run('publish',*lost_grant)['status']=='unknown'
         assert run('resume',*lost_grant)['status']=='unknown'
         assert run('publish',*lost_grant)['creationDispatchesThisCall']==0
-        logged=[json.loads(s) for s in (tool/'events.jsonl').read_text().splitlines()]
+        assert not run('prepare','--source-product-id','701','--copy-ref','lost','--refresh')['ok']
+        logged=[json.loads(f.read_bytes()) for f in (tool/'events').glob('*.json')]
         assert sum(m=='POST' and p.endswith('/product-applies') for m,p,_ in logged)==3
         # Change source facts after preparing a separate intent: no creation reaches the fixture.
         fixture['lost']=False
@@ -170,7 +172,11 @@ def exercise(root, prefix=None, merchant_root=None):
         src['skuList'][0]['priceInfo']['jdPrice']='999.99'
         save(file,fixture)
         assert not run('publish','--task',drift['taskId'],'--approval',drift['approvalFingerprint'],'--confirm','PUBLISH_SAME_SHOP_COPY')['ok']
-        log=[json.loads(s) for s in (tool/'events.jsonl').read_text().splitlines()]
+        refreshed=run('prepare','--source-product-id','701','--copy-ref','source-drift','--refresh')
+        assert refreshed['taskId']==drift['taskId'] and refreshed['approvalFingerprint']!=drift['approvalFingerprint']
+        assert Path(drift['bodyFile']).is_file() and Path(refreshed['bodyFile']).is_file()
+        assert not run('publish','--task',drift['taskId'],'--approval',drift['approvalFingerprint'],'--confirm','PUBLISH_SAME_SHOP_COPY')['ok']
+        log=[json.loads(f.read_bytes()) for f in (tool/'events').glob('*.json')]
         assert sum(m=='POST' and p.endswith('/product-applies') for m,p,_ in log)==3
         print(json.dumps({'sourceSkus':4,'galleryLengths':[1,2,3],'exactCopyCreateCalls':1,'authorizedImageSlots':1,
                           'unknownCreateReplayed':False,'extraTargetSlotDetected':True}))

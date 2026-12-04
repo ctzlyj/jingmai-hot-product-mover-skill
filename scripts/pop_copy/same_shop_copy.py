@@ -4,6 +4,7 @@ import json
 import re
 import time
 from types import SimpleNamespace
+from uuid import uuid4
 
 from . import pop_copy_pairing as sku
 from . import same_shop_layout as layout
@@ -24,6 +25,7 @@ def register(subs):
             p.add_argument('--image-changes', type=Path)
             p.add_argument('--series-display-name', help='加入源系列时采用的目标成员展示名')
             p.add_argument('--copy-ref', default='default', help='默认复用这一次；明确另建时给另一次业务引用')
+            p.add_argument('--refresh', action='store_true', help='尚未派发创建时刷新同一原任务的准备快照')
         else:
             p.add_argument('--task', required=True)
             p.add_argument('--endpoint', help='当前已核店的本机京麦工作台窗口')
@@ -76,6 +78,10 @@ def _source_id(args, entry):
         page+=1
 
 
+def _body_file(path, plan):
+    return safe_join(path,plan['bodyFile'])
+
+
 def _context(path, task, shop):
     plan=read_json(safe_join(path,'plan.json'))
     if not isinstance(plan,dict):
@@ -83,7 +89,7 @@ def _context(path, task, shop):
     fingerprint=sku._digest({k:v for k,v in plan.items() if k!='approvalFingerprint'})
     if (fingerprint!=plan.get('approvalFingerprint') or plan.get('taskId')!=task or plan.get('shop')!=shop
             or sku._digest(['same-shop-policed-copy',shop,plan['sourceProductId'],plan['copyRef']])!=task
-            or file_sha(safe_join(path,'publish-body.json'))!=plan['bodySha256']):
+            or file_sha(_body_file(path,plan))!=plan['bodySha256']):
         raise ValueError('原计划、店铺或创建正文字节不符，保留原件待核')
     return plan
 
@@ -91,7 +97,7 @@ def _context(path, task, shop):
 def _summary(plan, path):
     from .series_membership import source_series_id
     return {'ok':True,'status':'same-shop-prepared','taskId':plan['taskId'],'taskDirectory':str(path),
-            'approvalFingerprint':plan['approvalFingerprint'],'bodySha256':plan['bodySha256'],
+            'approvalFingerprint':plan['approvalFingerprint'],'bodySha256':plan['bodySha256'],'bodyFile':str(_body_file(path,plan)),
             'sourceProductId':plan['sourceProductId'],'sourceSkuOrder':plan['sourceSkuOrder'],
             'authorizedImageChanges':plan['imageChanges'],'followUp':plan['followUp'],
             'sourceAssetStatus':plan['assets'].get('status'),'sourceSeriesId':source_series_id(plan['sourceDetail']),
@@ -112,10 +118,20 @@ def _prepare(args, entry, shop):
     with FileLock(safe_join(path,'copy.lock')):
         if (path/'plan.json').is_file():
             old=_context(path,task,shop)
-            if (old['changeManifest']!=changes or selected is not None and selected!=old['selectedSourceSkuId']
-                    or args.series_display_name and args.series_display_name!=old.get('seriesDisplayName')):
-                raise ValueError('原任务已冻结不同的图位或选定 SKU；请回到原业务引用核对')
-            return _summary(old,path)
+            if selected is not None and selected!=old['selectedSourceSkuId']:
+                raise ValueError('原任务的选定 SKU 与本次不符')
+            selected=old['selectedSourceSkuId']
+            if not args.refresh:
+                if (args.image_changes and old['changeManifest']!=changes or
+                        args.series_display_name and args.series_display_name!=old.get('seriesDisplayName')):
+                    raise ValueError('原任务已冻结不同的图位或系列名；请回到原业务引用核对')
+                return _summary(old,path)
+            if (path/'dispatch.json').exists():
+                raise ValueError('原创建请求已经派发；请按原任务恢复或核对，不替换正文')
+            if not args.image_changes:
+                changes=old['changeManifest']
+            if not args.series_display_name:
+                args.series_display_name=old.get('seriesDisplayName')
         source=entry.read_owned_detail(int(pid))
         rows=sku.sku_rows(source,pid)
         if selected and selected not in rows:
@@ -130,7 +146,10 @@ def _prepare(args, entry, shop):
             atomic_json(evidence,assets)
             return {'ok':False,'status':'source-assets-need-evidence','taskId':task,'sourceProductId':pid,
                     'receipt':str(evidence),'nextAction':'沿同一准备命令补核源素材及视频回执。','platformWrites':0}
-        atomic_json(safe_join(path,'publish-body.json'),body)
+        revision='revisions/'+uuid4().hex
+        body_rel=revision+'/publish-body.json'
+        body_file=safe_join(path,body_rel)
+        atomic_json(body_file,body)
         if args.series_display_name and (not args.series_display_name.strip() or len(args.series_display_name)>30
                                          or any(ord(c)<32 for c in args.series_display_name)):
             raise ValueError('系列展示名称须为 1–30 字')
@@ -138,8 +157,9 @@ def _prepare(args, entry, shop):
               'selectedSourceSkuId':selected,'sourceSkuOrder':layout._ordered(rows),'sourceDetail':source,
               'declaredScalarFields':layout.scalar_fields(reference),'seriesDisplayName':args.series_display_name,
               'changeManifest':changes,'imageChanges':granted,'assets':assets,'followUp':follow,
-              'bodySha256':file_sha(path/'publish-body.json'),'preparedAt':int(time.time())}
+              'bodyFile':body_rel,'bodySha256':file_sha(body_file),'preparedAt':int(time.time())}
         plan['approvalFingerprint']=sku._digest(plan)
+        atomic_json(safe_join(path,revision+'/plan.json'),plan)
         atomic_json(safe_join(path,'plan.json'),plan)
         return _summary(plan,path)
 
@@ -188,9 +208,9 @@ def _dispatch(entry,path,plan,expected):
     current=entry.read_owned_detail(int(plan['sourceProductId']))
     changed=layout.compare(plan['sourceDetail'],current,plan['declaredScalarFields'])
     if not _is_same(changed):
-        raise ValueError('源商品或规格事实在准备后已变更，未提交原计划')
+        raise ValueError('源商品或规格事实在准备后已变更；沿原 prepare --refresh 重新核对后再提交')
     fresh, _=layout.build(plan['shop'],expected,entry.reference(plan['shop'],current))
-    if fresh!=read_json(path/'publish-body.json'):
+    if fresh!=read_json(_body_file(path,plan)):
         raise ValueError('当前类目模板生成的正文和原授权不一致')
     components=json.loads(fresh['schema'])
     brand=next(n['value'] for n in components if n['componentCode']=='WareBrand')
@@ -203,7 +223,7 @@ def _dispatch(entry,path,plan,expected):
     intent={k:plan[k] for k in ('taskId','bodySha256','approvalFingerprint','shop')}
     atomic_json(safe_join(path,'dispatch.json'),{**intent,'stage':'dispatching','startedAt':int(time.time())})
     try:
-        response=_post(entry,'/rest/sp-product/v0/product-applies',path/'publish-body.json')
+        response=_post(entry,'/rest/sp-product/v0/product-applies',_body_file(path,plan))
     except (entry.api.JdoError,OSError,RuntimeError):
         return _publication(path,plan)
     saved=safe_join(path,'accepted.json')
@@ -284,7 +304,11 @@ def _finish(entry,path,plan,expected,receipt,args,*,write=False,creation=0,valid
     done=(source_ok and _is_same(report) and all(assets[k]['status'] in ('verified','not-applicable') for k in ('materials','video'))
           and series_done and on_sale)
     writes = None if series_writes is None or assets.get('platformWrites') is None else creation+series_writes+assets['platformWrites']
+    if series.get('status') not in ('verified','not-applicable') and not series.get('nextArguments'):
+        series['nextArguments']=['series-membership','--config',str(args.config),'--profile',args.profile,
+                                 '--source-product-id',plan['sourceProductId'],'--target-product-id',pid,'--task-dir',str(path)]
     result={**base,**report,'ok':done,'status':'same-shop-complete' if done else 'same-shop-partial',
+            'consumerPageStatus':'series-option-visible-for-target-sku' if series.get('buyerStatus')=='visible' else 'unchecked',
             'publication':receipt,'targetProductId':pid,'listingStatus':listing,'sourceSelectedSkuId':source_id,
             'targetSelectedSkuId':tid,'buyerLink':f'https://item.jd.com/{tid}.html' if tid else None,'skuLinks':links,
             'buyerLinkSelection':'source-link-sku' if plan['selectedSourceSkuId'] else 'first-proven-source-row',
