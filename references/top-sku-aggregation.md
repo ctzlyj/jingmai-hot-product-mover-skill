@@ -7,7 +7,7 @@
 - 单一「颜色」销售维度，规格值写完整文案；
 - 每个 SKU 多图（源商品公共图组 + 参照 SKU 首图，至少 5 张）；
 - 价格严格等于源 SKU，不做任何加价、折扣或取整；
-- 每个 SKU 独立详情（默认生成逐 SKU HTML + 映射表 + 京麦客户端人工步骤）；
+- 每个 SKU 独立详情（按规格设置草稿中的电脑端、手机端详情并回读）；
 - 只保存草稿（`saveActionType=0`），回读 `productStatus=105`，绝不上架。
 
 触发词：**聚合上新、整合链接、类目TOP SKU聚合、组合链接草稿**。
@@ -18,7 +18,7 @@
 
 - 复用 `scripts/jdo_listing_mvp.py` 的 `configure_jdo_profile`、`mark_jdo_store_verified`、`get`、`run_jdo_large`，不复制新的 jdo 桥。
 - 复用 `scripts/win_no_window.py` 抑制子进程控制台窗口。
-- SKU 维度详情边界沿用 `references/jd-sku-detail-mode.md`：仅京麦客户端人工设置。
+- SKU 维度详情边界沿用 `references/jd-sku-detail-mode.md`：按官方工作台可见控件设置并用 jdo-cli 回读。
 - 源详情中的第三方平台标识、联系方式、二维码、水印、版权/授权风险按 mover 现有审核规则处理。
 
 ## 前置条件
@@ -158,22 +158,15 @@ PREPARED -> SUBMITTING -> CREATED
                       \-> UNKNOWN -> (回查) CREATED | PREPARED(--retry)
 ```
 
-### 第 5 步：SKU 维度详情（人工）
+### 第 5 步　设置每个 SKU 的独立详情
 
-本模式**不包含网页自动化**。`build` 已生成逐 SKU 详情 HTML、映射表和客户端人工步骤：
+草稿创建回执到手后，沿用同一次只存草稿授权和清单哈希，执行下列入口。去掉 `--confirm` 可先只读查看缺项。
 
-1. 在京麦客户端打开目标商品编辑页；
-2. 进入详情编辑器，切换到「详情随 SKU 切换」；
-3. 按 `sku_detail_mapping.json` 逐个选择对应详情；
-4. 保存后运行 `verify` 回读；
-5. 只有 `skuList[].productDetailDesc.desc` 全部非空，才视为 SKU 详情完成。
+```powershell
+python -X utf8 scripts/top_sku_aggregation.py configure-details --config task_config.json --confirm <checklistHash>
+```
 
-交付时必须记录：
-
-- `detailMode=SPU`
-- `skuDetailManualPending=true`
-- `skuDetailPendingKeys`（待设置 SKU 列表）
-- 客户端人工步骤
+入口先通过 jdo-cli 确认草稿属于本店、状态为 105、规格唯一。优先取各入选 SKU 的独立详情，缺失时沿用其源商品详情。编辑器必须属于本店已授权工作台、指向本次申请单并提供对应规格的商品描述控件。电脑端和手机端来源不同，需要工作台能够分别编辑两端。按准确规格填入后只点保存。遇到页面能力不足，交付具体缺项及逐 SKU 文件，可在京麦客户端补齐后继续运行 verify。保存结果未知时先回读同一申请单。
 
 ### 第 6 步：verify（只读）
 
@@ -186,7 +179,7 @@ python -X utf8 scripts/top_sku_aggregation.py verify --config task_config.json
 1. 每个 SKU 有价且等于源价；
 2. 销售属性只有「颜色」；
 3. 每个图组至少 5 张；
-4. 每个 SKU 的 `productDetailDesc.desc` 非空（人工完成后）。
+4. 每个实际 SKU 的 desc、mobileDesc 与该规格已确认的源内容一致。
 
 另加草稿状态检查：`productStatus=105`；`103` 表示已在售，必须报警。
 
@@ -197,18 +190,14 @@ SKU 数量校验：`len(skus) == len(expected)`，并列出缺失/多出的规�
 退出码：
 
 - `0`：四项全部通过；
-- `3`：草稿与三项通过，但 SKU 详情仍待人工；
+- `3`：草稿与三项通过，但 SKU 详情仍待核实；
 - `2`：存在其他问题。
 
 ## 六个冲突的收口
 
 ### 1. SKU 维度详情
 
-- 默认按 `references/jd-sku-detail-mode.md` 的硬边界：仅京麦客户端人工设置。
-- 不探测 `descModel`、灰度 key、接口参数或 JS chunk。
-- 不包含 Playwright/CDP/网页自动化脚本。
-- 交付 `skuDetailManualPending=true`，人工完成后回读 `skuList[].productDetailDesc.desc`。
-- 只有在用户明确授权并指定测试店/类目/TOP N 后，才可做一次受控网页路径验证；该验证是一次性实验，不进入本 Skill 的默认模式，且必须回读 `skuList[].productDetailDesc.desc`，不能只看页面保存成功。
+以 `verify_report.json` 的 SKU、两端内容比对和草稿状态为准。未通过时保持 `skuDetailManualPending=true` 并给出具体规格。
 
 ### 2. 提交幂等
 
@@ -271,10 +260,10 @@ SKU 数量校验：`len(skus) == len(expected)`，并列出缺失/多出的规�
 - 每个 SKU 有价且等于源价；
 - 销售属性只有「颜色」；
 - 每个图组至少 5 张；
-- 每个 SKU 的 `productDetailDesc.desc` 非空（人工完成后）；
+- 每个实际 SKU 的 desc、mobileDesc 与该规格已确认的源内容一致；
 - `submit_state.json` 为 `CREATED`，且有 applyId。
 
-SKU 详情未完成时，只能报告「草稿已创建，SKU 详情待京麦客户端人工设置」，不能报告「全部完成」。
+SKU 详情未完成时，只能报告「草稿已创建，所列规格的独立详情待核实」，不能报告「全部完成」。
 
 ## 边界
 

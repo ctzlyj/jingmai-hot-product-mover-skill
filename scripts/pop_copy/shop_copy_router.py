@@ -13,6 +13,7 @@ def main(argv=None):
     from . import shop_copy_history as history
     from . import shop_copy_existing as existing
     from . import recheck_candidates
+    from . import same_shop_copy, series_membership
     parser = argparse.ArgumentParser(description='自家两店商品复制与按原批次恢复')
     subs = parser.add_subparsers(dest='action',required=True)
     materials.register(subs)
@@ -20,6 +21,8 @@ def main(argv=None):
     history.register(subs)
     existing.register(subs)
     recheck_candidates.register(subs)
+    same_shop_copy.register(subs)
+    series_membership.register(subs)
     review = subs.add_parser('diagnose-application',help='读取指定目标商品的原申请、审核原因和商品库状态')
     review.add_argument('--target-config',type=Path,required=True)
     review.add_argument('--target-profile',required=True)
@@ -75,6 +78,10 @@ def main(argv=None):
             result=existing.run(args,ops)
         elif args.action=='recheck-candidates':
             result=recheck_candidates.run(args)
+        elif args.action=='same-shop':
+            result=same_shop_copy.run(args,ops)
+        elif args.action=='series-membership':
+            result=series_membership.run(args,ops)
         elif args.action=='diagnose-application':
             target=ops.verify(args.target_config,args.target_profile)
             review=ops.application_observation(args.product_id,args.apply_id)

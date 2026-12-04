@@ -414,8 +414,9 @@ def _attr_components(records,prefix,components,missing,where):
     return result
 
 
-def _prepare_schema(frozen,reference,media,delivery):
-    content=plan_copy(frozen)['content']
+def _prepare_schema(frozen,reference,media,delivery,*,content=None):
+    if content is None:
+        content=plan_copy(frozen)['content']
     product=frozen['sourceDetail']['productInfo']
     src_rows=sku_rows(frozen['sourceDetail'],frozen['sourceProductId'])
     nodes=list(_template_nodes((reference.get('schema') or {}).get('componentList') or []))

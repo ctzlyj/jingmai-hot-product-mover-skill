@@ -13,6 +13,7 @@ jobs:
         with:
           python-version: "3.13"
       - run: python -m pip install -r requirements.txt
+      - run: python -m playwright install chromium
       - run: python -m unittest discover -s tests -v
       - run: python -m compileall -q scripts tests
       - run: python -B tests/pop_photo_sample_contract.py
@@ -21,3 +22,5 @@ jobs:
       - run: python -B tests/pop_copy_existing_contract.py
       - run: python -B tests/pop_copy_rendered_alias_contract.py
       - run: python -B tests/pop_copy_candidate_recheck_contract.py
+      - run: python -B tests/pop_same_shop_contract.py
+      - run: python -B tests/pop_top_sku_contract.py

@@ -21,9 +21,9 @@
 | 云浏览器、Browser-Act多账号隔离、模型代理 | 当前没有必要，不自动启用云服务、付费模型或复制业务资料 |
 
 
-## 不走浏览器的功能：SKU 维度详情
+## SKU 维度详情的编辑入口
 
-SKU 维度详情（“详情随 SKU 切换”）**不走网页自动化**，也不能用客户端 CDP、Playwright、浏览器插件或远程调试替代。浏览器只用于公开来源采集和登录观察，不用于京麦客户端 UI 或商品发布。该功能必须由用户在京麦客户端人工设置，详见 `jd-sku-detail-mode.md`。
+普通上新包的 SKU 维度详情在京麦客户端设置。TOP 聚合草稿使用 configure-details，先核对原任务申请单、店铺与草稿状态，再进入该店已授权工作台的商品描述编辑器，保存后由 jdo-cli 回读。入口和未开放控件时的操作见 `jd-sku-detail-mode.md`。
 ## 已实现：公开源视频补采
 
 `jd_product_mover.fetch_video_info_with_browser` 复用 `browser_source_read.py` 和 `browser_collectors/jd_video.js`。原先依赖临时 `npx`、固定等待5秒，并取第一条播放接口资源；页面含其他视频时缺少目标身份匹配。

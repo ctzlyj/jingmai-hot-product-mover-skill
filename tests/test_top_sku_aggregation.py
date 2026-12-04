@@ -629,9 +629,9 @@ class VerifyTests(unittest.TestCase):
         if skus is None:
             skus = [
                 {"skuId": 1, "saleAttrs": [{"attrName": "颜色", "attrValueAlias": "规格1"}],
-                 "priceInfo": {"jdPrice": 19.9}, "productDetailDesc": {"desc": detail}},
+                 "priceInfo": {"jdPrice": 19.9}, "productDetailDesc": {"desc": detail, "mobileDesc": detail}},
                 {"skuId": 2, "saleAttrs": [{"attrName": "颜色", "attrValueAlias": "规格2"}],
-                 "priceInfo": {"jdPrice": 29.9}, "productDetailDesc": {"desc": detail}},
+                 "priceInfo": {"jdPrice": 29.9}, "productDetailDesc": {"desc": detail, "mobileDesc": detail}},
             ]
         apply_detail = {
             "productInfo": {"productId": product_id, "productStatus": status, "wareStatus": 2},
