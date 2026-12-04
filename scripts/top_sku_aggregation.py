@@ -7,7 +7,7 @@
 
 硬边界：
 - 只保存草稿：saveActionType=0，回读 productStatus=105；绝不点「提交并上架」。
-- SKU 维度详情仅京麦客户端人工设置；本脚本不包含网页自动化/Playwright/CDP。
+- configure-details 可在已授权的草稿工作台设置独立详情；verify 按实际 SKU 回读双端内容。
 - 提交前必须有确认清单哈希；已有 applyId、SUBMITTING、CREATED 一律停止。
 - 结果未知先按 applyId/标题+时间回查，确认未创建才允许 --retry。
 """
@@ -132,6 +132,11 @@ def _canonical(value: Any) -> str:
 
 def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def detail_hash(html: str) -> str:
+    # HTML textareas normalize line endings. Compare the full content on both platforms.
+    return _sha256_text(html.replace("\r\n", "\n").replace("\r", "\n"))
 
 
 def load_mover():
@@ -362,9 +367,13 @@ def build_components(cfg: dict, sources: dict, mapping: dict) -> dict:
         source = sources.get(str(item["pid"]))
         if not source:
             raise BuildError(f"源商品 {item['pid']} 不在 source_applies.json")
-        detail = (source.get("productInfo") or {}).get("productDetailDesc") or {}
-        pc = str(detail.get("desc") or "")
-        mobile = str(detail.get("mobileDesc") or pc)
+        public = (source.get("productInfo") or {}).get("productDetailDesc") or {}
+        selected = index.get(str(item["skuId"]))
+        if not selected or selected[0] != str(item["pid"]):
+            raise BuildError("销量入选 SKU 不属于该源商品")
+        specific = selected[1].get("productDetailDesc") or {}
+        pc = str(specific.get("desc") or public.get("desc") or "")
+        mobile = str(specific.get("mobileDesc") or (pc if specific.get("desc") else public.get("mobileDesc")) or pc)
         if not pc.strip():
             raise BuildError(f"源商品 {item['pid']} 商品详情为空")
         per_sku[item["spec"]] = {"pc": pc, "mobile": mobile, "pid": str(item["pid"])}
@@ -467,6 +476,7 @@ def build_components(cfg: dict, sources: dict, mapping: dict) -> dict:
             "price": f"{configured_price:.2f}", "spec": item["spec"],
             "detailFile": pc_file, "detailMobileFile": mobile_file,
             "detailLen": len(detail["pc"]), "images": len(gallery),
+            "pcHash": detail_hash(detail["pc"]), "mobileHash": detail_hash(detail["mobile"]),
         })
         csv_rows.append([
             str(item["n"]), item["skuId"], str(item["pid"]),
@@ -538,7 +548,8 @@ def _checklist_payload(cfg: dict, result: dict) -> dict:
         "saveActionType": 0,
         "skus": [
             {"n": sku["n"], "pid": sku["pid"], "skuId": sku["skuId"],
-             "price": sku["price"], "spec": sku["spec"], "images": sku["images"]}
+             "price": sku["price"], "spec": sku["spec"], "images": sku["images"],
+             "pcHash": sku["pcHash"], "mobileHash": sku["mobileHash"]}
             for sku in result["manifest_skus"]
         ],
         "top1": result["top1"],
@@ -607,12 +618,12 @@ def _checklist_markdown(cfg: dict, result: dict, digest: str) -> str:
         lines.append("- 未命中第三方平台/联系方式/二维码标记")
     lines += [
         "",
-        "## SKU 维度详情（人工待办）",
+        "## SKU 维度详情",
         "",
         "- 详情模式：SPU",
         "- skuDetailManualPending：true",
         "- 待设置 SKU：" + "、".join(sku["spec"] for sku in result["manifest_skus"]),
-        "- 客户端步骤见 `sku-detail-manual.md`；人工完成后运行 `verify` 回读 "
+        "- 运行 configure-details 设置详情；客户端备选步骤见 `sku-detail-manual.md`。完成后运行 verify 回读 "
         "`skuList[].productDetailDesc.desc`。",
         "",
         "## 提交前确认",
@@ -628,15 +639,15 @@ def _manual_markdown(cfg: dict, result: dict) -> str:
     lines = [
         "# 逐 SKU 详情 — 京麦客户端人工待办",
         "",
-        "> SKU 维度详情（详情随 SKU 切换）仅京麦客户端人工设置。本模式不包含网页自动化、"
-        "Playwright、CDP，也不探测 descModel。",
+        "> SKU 维度详情（详情随 SKU 切换）可在已授权的草稿编辑页用 configure-details 设置。缺少控件时按下列步骤操作。"
+        "保存后逐 SKU 核实两端内容。",
         "",
         "## 客户端步骤",
         "",
         "1. 在京麦客户端打开目标商品编辑页。",
         "2. 进入详情编辑器，切换到「详情随 SKU 切换」模式。",
         "3. 按下方清单逐个选择对应详情内容（HTML 文件已生成）。",
-        "4. 保存后运行回读命令，确认每个 SKU 的 `skuList[].productDetailDesc.desc` 非空。",
+        "4. 保存后运行回读命令，核对每个 SKU 的 `skuList[].productDetailDesc.desc` 和 mobileDesc 内容。",
         "5. 只有回读全部通过后，才把 `skuDetailManualPending` 视为完成。",
         "",
         "## 逐 SKU 映射",
@@ -765,8 +776,14 @@ def verify_store(jm, cfg: dict) -> dict:
         raise AggregationError(f"venderId 不符: 远端 {actual_vender} != 配置 {cfg['venderId']}")
     if actual_shop != cfg["shopName"]:
         raise AggregationError(f"shopName 不符: 远端 {actual_shop!r} != 配置 {cfg['shopName']!r}")
-    jm.mark_jdo_store_verified(cfg["jdoProfile"], actual_vender, actual_shop)
-    return {"venderId": actual_vender, "shopName": actual_shop}
+    shop_id = (info.get("shopBaseInfo") or {}).get("shopId")
+    if cfg.get("shopId") and str(cfg["shopId"]) != str(shop_id):
+        raise AggregationError("shopId 与指定店铺不符")
+    if shop_id:
+        jm.mark_jdo_store_verified(cfg["jdoProfile"], actual_vender, actual_shop, int(shop_id))
+    else:
+        jm.mark_jdo_store_verified(cfg["jdoProfile"], actual_vender, actual_shop)
+    return {"profile": cfg["jdoProfile"], "venderId": actual_vender, "shopName": actual_shop, "shopId": shop_id}
 
 
 def list_products(jm, cfg: dict) -> list[dict]:
@@ -1203,15 +1220,26 @@ def verify(cfg_path: Path) -> dict:
     skus = data.get("skuList") or []
     expected = {sku["spec"]: sku for sku in manifest.get("skus") or []}
     problems: list[str] = []
+    apply_info = data.get("applyInfo") or {}
+    observed_ids = [str(obj["applyId"]) for obj in (data, apply_info) if obj.get("applyId") is not None]
+    if resp.get("success") is False or resp.get("errorList") or any(value != apply_id for value in observed_ids):
+        problems.append("草稿申请详情回执失败或申请编号不符")
     pending: list[str] = []
     actual_specs: list[str] = []
+    detail_rows = []
+    identifiers = set()
     priced = single = multi = detail_ok = True
     for sku in skus:
         attrs = {attr.get("attrName"): attr.get("attrValueAlias")
                  for attr in (sku.get("saleAttrs") or [])}
         price = (sku.get("priceInfo") or {}).get("jdPrice")
         detail_desc = sku.get("productDetailDesc")
-        desc = detail_desc.get("desc") if isinstance(detail_desc, dict) else detail_desc
+        detail_desc = detail_desc if isinstance(detail_desc, dict) else {}
+        sid = str(sku.get("skuId") or "")
+        if not sid.isdecimal() or int(sid) == 0 or sid in identifiers:
+            problems.append("草稿 SKU 编号缺失或重复")
+            detail_ok = False
+        identifiers.add(sid)
         alias = list(attrs.values())
         spec = alias[0] if alias else "?"
         actual_specs.append(spec)
@@ -1226,12 +1254,23 @@ def verify(cfg_path: Path) -> dict:
             if price not in (None, "") and money(price) != money(item["price"]):
                 priced = False
                 problems.append(f"{spec} 价格 {price} != 期望 {item['price']}")
-            if not desc:
+            channels = {}
+            for channel, field, hash_key, file_key in (("pc", "desc", "pcHash", "detailFile"),
+                                                       ("mobile", "mobileDesc", "mobileHash", "detailMobileFile")):
+                filename = str(item.get(file_key) or "")
+                path = out_dir / filename
+                # Older tasks predate the digest. They remain readable, but cannot authorize editor writes.
+                reference = item.get(hash_key)
+                if not reference and filename and path.resolve().parent == out_dir.resolve() and path.is_file():
+                    reference = detail_hash(path.read_text(encoding="utf-8"))
+                actual = detail_desc.get(field)
+                channels[channel] = ("missing" if not actual else "matched" if isinstance(actual, str)
+                                     and detail_hash(actual) == reference else "different")
+            detail_rows.append({"skuId": sid, "spec": spec, **channels})
+            if set(channels.values()) != {"matched"}:
                 detail_ok = False
                 pending.append(spec)
-            elif abs(len(desc) - int(item["detailLen"])) > 600:
-                problems.append(f"{spec} SKU详情长度 {len(desc)} 与源 {item['detailLen']} 偏差大")
-        elif not desc:
+        else:
             detail_ok = False
             pending.append(spec)
     expected_specs = set(expected)
@@ -1263,8 +1302,11 @@ def verify(cfg_path: Path) -> dict:
             "page": 1, "pageSize": 10,
         })
         rows = listing.get("data") or []
-        if rows:
-            status = rows[0].get("productStatus")
+        matches = [r for r in rows if str(r.get("productId")) == str(status_query_id)]
+        if listing.get("success") is False or listing.get("errorList"):
+            matches = []
+        if len(matches) == 1:
+            status = matches[0].get("productStatus")
             try:
                 status = int(status) if status is not None else None
             except (TypeError, ValueError):
@@ -1283,7 +1325,7 @@ def verify(cfg_path: Path) -> dict:
         "priced": priced,
         "singleColorDimension": single,
         "multiImage": multi,
-        "skuDetailPerSku": detail_ok,
+        "skuDetailPerSku": detail_ok and sku_count_matches and single and len(identifiers) == len(expected),
         "skuCountMatches": sku_count_matches,
         "draftNotOnSale": draft_ok,
     }
@@ -1294,7 +1336,11 @@ def verify(cfg_path: Path) -> dict:
         "wareStatus": product_info.get("wareStatus"),
         "skuCount": len(skus),
         "checks": checks,
-        "skuDetailManualPending": not detail_ok,
+        "skuDetailManualPending": not checks["skuDetailPerSku"],
+        "skuDetailRows": detail_rows,
+        "draftRevision": _sha256_text(_canonical({"applyInfo": {k: apply_info.get(k) for k in ("applyId", "dataVersion")},
+            "dataVersion": data.get("dataVersion"), "productInfo": product_info, "material": data.get("material"),
+            "skuList": skus})),
         "skuDetailPendingKeys": pending,
         "problems": problems,
         "checkedAt": _now_iso(),
@@ -1374,6 +1420,10 @@ def main(argv: list[str] | None = None) -> int:
     submit_parser.add_argument("--retry", action="store_true")
     verify_parser = sub.add_parser("verify", help="只读回读验证")
     verify_parser.add_argument("--config", required=True)
+    editor = sub.add_parser("configure-details", help="为本任务已有草稿设置逐 SKU 详情并回读")
+    editor.add_argument("--config", required=True)
+    editor.add_argument("--confirm", help="使用本次草稿的确认清单哈希保存；省略时只核对")
+    editor.add_argument("--endpoint", help="采销端已授权的本机工作台会话")
     reconcile_parser = sub.add_parser("reconcile", help="只读回查提交结果")
     reconcile_parser.add_argument("--config", required=True)
     profile_parser = sub.add_parser("profile-check", help="只读检测浏览器 Profile 占用")
@@ -1390,11 +1440,16 @@ def main(argv: list[str] | None = None) -> int:
             result = submit(args.config, args.confirm, retry=args.retry)
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return {"CREATED": 0, "VALIDATION_FAILED": 1, "UNKNOWN": 2}.get(result.get("status"), 2)
+        if args.command == "configure-details":
+            from top_sku_draft_details import configure
+            report = configure(sys.modules[__name__], args)
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            return 0 if report["status"] == "verified" else 3
         if args.command == "verify":
             report = verify(args.config)
             print(json.dumps(report, ensure_ascii=False, indent=2))
             checks = report.get("checks") or {}
-            if all(checks.values()):
+            if all(checks.values()) and not report["problems"]:
                 return 0
             if not checks.get("skuDetailPerSku") and not report.get("problems"):
                 return 3

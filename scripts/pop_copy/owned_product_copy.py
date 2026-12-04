@@ -414,8 +414,9 @@ def _attr_components(records,prefix,components,missing,where):
     return result
 
 
-def _prepare_schema(frozen,reference,media,delivery):
-    content=plan_copy(frozen)['content']
+def _prepare_schema(frozen,reference,media,delivery,*,content=None,same_store=False):
+    if content is None:
+        content=plan_copy(frozen)['content']
     product=frozen['sourceDetail']['productInfo']
     src_rows=sku_rows(frozen['sourceDetail'],frozen['sourceProductId'])
     nodes=list(_template_nodes((reference.get('schema') or {}).get('componentList') or []))
@@ -485,7 +486,7 @@ def _prepare_schema(frozen,reference,media,delivery):
         resolved={url:asset(url) for url in parsed.images}
         if any(value is None for value in resolved.values()):continue
         try:
-            value=parsed.remap({old:_detail_url(new) for old,new in resolved.items()})
+            value=html if same_store else parsed.remap({old:_detail_url(new) for old,new in resolved.items()})
         except (ValueError,KeyError) as error:
             missing.append(str(error));continue
         props={'desc':value,'userAgent':channel}
@@ -584,7 +585,7 @@ def _prepare_schema(frozen,reference,media,delivery):
         used.update(supplied)
         sku_template=next((n for n in nodes if n['componentCode']=='SKU'),{})
         for n in _template_nodes(sku_template.get('childrenComponents') or []):
-            if _required(n) and n['componentCode'] not in supplied and n['componentCode'] not in ('img','SKU'):
+            if not same_store and _required(n) and n['componentCode'] not in supplied and n['componentCode'] not in ('img','SKU'):
                 missing.append('SKU '+sid+' 缺少目标必填组件 '+n['componentCode'])
     add(schema,'SKUS',sku_nodes,True)
     for key,role,code in (('mainGroups','mainGroup','WareSkuImg'),('rectangleGroups','rectangleGroup','LongImg')):
@@ -600,7 +601,7 @@ def _prepare_schema(frozen,reference,media,delivery):
         if items:add(schema,code,items)
     for n in nodes:
         code=n['componentCode']
-        if _required(n) and code not in used and code not in ('SKU','img','detail'):
+        if not same_store and _required(n) and code not in used and code not in ('SKU','img','detail'):
             missing.append('目标类目必填组件未从源事实生成：'+code)
     return schema,list(dict.fromkeys(missing)),follow
 

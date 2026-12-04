@@ -43,7 +43,7 @@
 .\.venv\Scripts\python.exe scripts\top_sku_aggregation.py verify --config task_config.json
 ```
 
-只保存草稿（`saveActionType=0`，回读 `productStatus=105`），不提供上架路径。SKU 维度详情默认生成逐 SKU HTML + 映射表 + 京麦客户端人工步骤，`skuDetailManualPending=true`；人工完成后回读 `skuList[].productDetailDesc.desc`。完整规则见 `references/top-sku-aggregation.md`。
+只保存草稿（`saveActionType=0`，回读 `productStatus=105`）。草稿创建后，`configure-details` 在本店授权工作台设置独立详情，`verify` 按目标 SKU 核实规格、电脑及手机端内容。未完成的规格保留在 `skuDetailPendingKeys`。操作见 [TOP 销量 SKU 聚合草稿](references/top-sku-aggregation.md)。
 
 ## 安装
 

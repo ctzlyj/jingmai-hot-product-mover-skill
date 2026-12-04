@@ -11,10 +11,10 @@ class SkuDetailModeBoundaryTests(unittest.TestCase):
         self.assertIn('## 详情模式边界', text)
         for phrase in (
             '默认 SPU',
-            '仅京麦客户端人工设置',
+            '普通上新包的 SKU 详情沿用京麦客户端人工步骤',
             '禁止探测 descModel',
-            '禁止网页自动化',
-            '禁止客户端 CDP',
+            'configure-details',
+            '本店草稿编辑器可见的商品描述控件',
             'productInfo.productDetailDesc',
             'skuList[].productDetailDesc.desc',
         ):
@@ -36,10 +36,11 @@ class SkuDetailModeBoundaryTests(unittest.TestCase):
         ):
             self.assertIn(phrase, text)
 
-    def test_browser_source_routing_does_not_route_sku_detail_to_browser(self):
+    def test_browser_source_routing_scopes_the_draft_editor(self):
         text = (ROOT / 'references' / 'browser-source-routing.md').read_text(encoding='utf-8')
         self.assertIn('SKU 维度详情', text)
-        self.assertIn('不走网页自动化', text)
+        self.assertIn('TOP 聚合草稿使用 configure-details', text)
+        self.assertIn('普通上新包的 SKU 维度详情在京麦客户端设置', text)
 
 
 class ListingPackageBoundaryTests(unittest.TestCase):
