@@ -500,7 +500,7 @@ def verify_package(root,attempts=18,interval=10):
  from image_patch_update import group_urls
  groups=group_urls(apply)
  if (detail.get('productInfo') or {}).get('productName')!=listing['product']['title']:problems.append('title mismatch')
- if int(((detail.get('productInfo') or {}).get('productStatus') or {}).get('productStatusNew') or 0) not in ON_SALE_STATUSES:problems.append('product not on sale')
+ if cli.product_status_code(detail.get('productInfo') or {}) not in ON_SALE_STATUSES:problems.append('product not on sale')
  expected_main=[i['upload']['imgUrl'] for i in listing['images'] if i['role']=='spu_main']
  if groups.get('0000000000')!=expected_main:problems.append('SPU main image order mismatch')
  stocks={str(s.get('skuId')):s for s in cli.query_sku_stocks([int(s['skuId']) for s in detail['skuList']])}

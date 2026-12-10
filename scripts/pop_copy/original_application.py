@@ -4,6 +4,24 @@ from typing import Any
 import jdo_listing_mvp as jingmai
 
 
+COMPLIANCE_QUERY = {"queryScene": "pop", "sourceLabel": 1001}
+
+
+def application_stage(info: dict, *, online_verified: bool = False) -> str:
+    """Describe only the evidence from the matched application and live product."""
+    state = str(info.get("draftComputeStatus"))
+    if state == "3":
+        return "rejected"
+    if state == "2":
+        violations = info.get("violationCount")
+        if online_verified and type(violations) in (int, str) and str(violations) == "0":
+            return "online-effective"
+        return "audit-passed"
+    if info.get("applyId") or state == "1":
+        return "submitted"
+    return "unknown"
+
+
 def read_rejection(product_id: int, *, apply_id=None, detail=None) -> dict[str, Any] | None:
     try:
         if detail is None:
@@ -37,7 +55,8 @@ def read_rejection(product_id: int, *, apply_id=None, detail=None) -> dict[str, 
         rejection["latestProductReview"] = {**reasons, "productId": str(product_id), "originalApplicationVerified": False}
     fields = ["productId", "productName", "keeperReason", "pushReason",
               "draftStatus", "draftComputeStatus", "keeperStatus"]
-    args = {"page": 1, "pageSize": 10, "sortBy": "created", "sortType": "desc", "productIdList": [product_id]}
+    args = {"page": 1, "pageSize": 10, "sortBy": "created", "sortType": "desc", "productIdList": [product_id],
+            **COMPLIANCE_QUERY}
     endpoint = "/rest/sp-product/v0/product-applies"
     # Older CLI schemas can reject optional fields before returning a JSON envelope.
     for scope in (["applyId", "auditReason", *fields], ["auditReason", *fields], fields):

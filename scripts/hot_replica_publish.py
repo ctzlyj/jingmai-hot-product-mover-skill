@@ -283,8 +283,11 @@ def build_edit_body(folder, listing, uploaded, publish_dir, plan, reps, apply_da
                 fixed += 1
         if swapped != 1:
             raise RuntimeError(f"{image_key} 首图槽位异常：swapped={swapped}")
-        sku_comp["value"] = [c for c in sku_comp["value"] if c["componentCode"] != "SkuStockNum"]
-        sku_comp["value"].insert(0, {"componentCode": "SkuId", "value": sku_id})
+        sku_comp["value"] = [
+            {"componentCode": "SkuId", "value": sku_id},
+            {"componentCode": "SkuUUid", "value": str(sku_id)},
+            *(c for c in sku_comp["value"] if c["componentCode"] not in {"SkuStockNum", "SkuId", "SkuUUid"}),
+        ]
         sku_comp["value"].append({"componentCode": "SkuGgtImage", "value": [
             {"componentCode": "img", "properties": [
                 {"key": "imgUrl", "value": ggt_url},

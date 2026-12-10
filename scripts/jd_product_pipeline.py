@@ -198,6 +198,8 @@ def verify_store_identity(store_config: dict[str, Any], profile: str) -> dict[st
 
 
 def product_apply_rejection(product_id: int, *, apply_id=None, detail=None) -> dict[str, Any] | None:
+    from pop_copy.original_application import COMPLIANCE_QUERY
+
     if apply_id is not None or detail is not None:
         from pop_copy.original_application import read_rejection
         return read_rejection(product_id, apply_id=apply_id, detail=detail)
@@ -228,6 +230,7 @@ def product_apply_rejection(product_id: int, *, apply_id=None, detail=None) -> d
                 "sortBy": "created",
                 "sortType": "desc",
                 "productIdList": [product_id],
+                **COMPLIANCE_QUERY,
                 "scopeSet": [
                     "productId", "productName", "keeperReason", "pushReason",
                     "draftStatus", "draftComputeStatus", "keeperStatus",

@@ -6,6 +6,8 @@ import time
 from types import SimpleNamespace
 from uuid import uuid4
 
+from jdo_listing_mvp import product_status_code
+
 from . import pop_copy_pairing as sku
 from . import same_shop_layout as layout
 from .safety import atomic_json, file_sha, read_json, safe_join
@@ -269,7 +271,7 @@ def _finish(entry,path,plan,expected,receipt,args,*,write=False,creation=0,valid
         raise ValueError('目标商品回读仍包含源 SKU 编号，拒绝后续关联')
     report=layout.compare(expected,target,plan['declaredScalarFields'])
     listing={k:target['productInfo'][k] for k in ('productStatus','productStatusNew','wareStatus') if k in target['productInfo']}
-    on_sale=str(listing.get('productStatusNew',listing.get('productStatus')))=='103'
+    on_sale=product_status_code(listing) in (1, 103)
     pairs=report['skuPairs']
     source_id=plan['selectedSourceSkuId'] or next((s for s in report['sourceSkuOrder'] if s in pairs),None)
     tid=pairs.get(source_id)

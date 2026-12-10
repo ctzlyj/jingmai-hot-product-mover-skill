@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import io
 import json
 import os
 import re
@@ -17,7 +18,7 @@ from copy import deepcopy
 from datetime import datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from PIL import Image
 
@@ -51,6 +52,101 @@ _VERIFIED_JDO_STORE: dict[str, Any] | None = None
 
 class JdoError(RuntimeError):
     pass
+
+
+def validate_full_edit_schema(payload: dict, request_text: str, *, confirm_sku_rebuild: str = "",
+                              check_target_template: bool = False) -> list[dict]:
+    schema = payload.get("schema")
+    if isinstance(schema, str):
+        schema = json.loads(schema)
+    groups = [row for row in schema or [] if row.get("componentCode") == "SKUS"]
+    if len(groups) != 1 or not groups[0].get("value"):
+        raise JdoError("编辑 Schema 缺少唯一且非空的 SKU 集合")
+    sku_rows = groups[0]["value"]
+    existing_ids = set()
+    missing_identity = False
+    for sku in sku_rows:
+        fields = {}
+        for item in sku.get("value") or []:
+            code = item["componentCode"]
+            if code in fields:
+                raise JdoError(f"编辑 Schema 的 SKU 字段重复：{code}")
+            fields[code] = item
+        if "SkuStockNum" in fields:
+            raise JdoError("已有商品整版编辑禁止携带SkuStockNum；请用库存专用接口单独设置")
+        sid = fields.get("SkuId", {}).get("value")
+        uid = fields.get("SkuUUid", {}).get("value")
+        if sid not in (None, ""):
+            if not re.fullmatch(r"[1-9][0-9]*", str(sid)) or str(sid) in existing_ids:
+                raise JdoError("编辑 Schema 的 SkuId 无效或重复")
+            existing_ids.add(str(sid))
+        if sid in (None, "") or uid is None or not str(uid).strip():
+            missing_identity = True
+        elif str(sid) != str(uid):
+            raise JdoError("编辑 Schema 的 SkuId 和 SkuUUid 必须对应同一原 SKU")
+        for attribute in fields.get("VenderCategoryValue", {}).get("value") or []:
+            mappings = [p.get("value") for p in attribute.get("properties") or [] if p.get("key") == "mappingId"]
+            if (len(mappings) != 1 or isinstance(mappings[0], bool)
+                    or not isinstance(mappings[0], (int, str)) or not str(mappings[0]).strip()):
+                raise JdoError(f"销售属性 {attribute['componentCode']} 的 mappingId 必须非空，"
+                               "请用原销售属性的 attrValues 回填并核对颜色图组后再提交")
+    if check_target_template and target_category_requires_sku_rebuild(payload["productApplyDTO"], existing_ids):
+        missing_identity = True
+    if missing_identity:
+        scope = json.dumps(require_verified_jdo_store(), ensure_ascii=False, sort_keys=True)
+        fingerprint = hashlib.sha256((scope + "\n" + request_text).encode("utf-8")).hexdigest()
+        if confirm_sku_rebuild != fingerprint:
+            raise JdoError("目标类目模板或编辑 Schema 缺少 SkuId 或 SkuUUid。旧链接将失效，需重新生成新 SKU ID。"
+                           "请告知商家并取得二次明确确认后，再对同店同一请求传入 "
+                           f"--confirm-sku-rebuild {fingerprint}")
+    return sku_rows
+
+
+def target_category_requires_sku_rebuild(product_apply: dict, existing_ids: set[str]) -> bool:
+    product_id = product_apply["productId"]
+    target_category = str((product_apply.get("categoryDTO") or {}).get("lastCategoryId") or "")
+    if not re.fullmatch(r"[1-9][0-9]*", target_category):
+        raise JdoError("编辑请求缺少有效的目标类目，无法核对 SKU 身份")
+    detail = get("jdo-product-status", "/rest/sp-product/v0/products/{productId}",
+                 {"productId": product_id, "scene": "pop"}).get("data") or {}
+    product = detail.get("productInfo") or {}
+    current_id = product.get("productId") or detail.get("productId")
+    current_category = str((product.get("categoryDetail") or detail.get("categoryDTO") or {}).get("lastCategoryId") or "")
+    if str(current_id) != str(product_id) or not re.fullmatch(r"[1-9][0-9]*", current_category):
+        raise JdoError("未能核对原商品和当前类目，已阻止整版编辑")
+    current_skus = detail.get("skuList")
+    if not isinstance(current_skus, list) or not current_skus:
+        raise JdoError("未取得原商品 SKU 清单，已阻止整版编辑")
+    current_ids = {str(row.get("skuId") or "") for row in current_skus if isinstance(row, dict)}
+    if len(current_ids) != len(current_skus) or any(not re.fullmatch(r"[1-9][0-9]*", sku_id) for sku_id in current_ids):
+        raise JdoError("原商品 SKU 清单存在重复或无效身份，已阻止整版编辑")
+    if existing_ids - current_ids:
+        raise JdoError("编辑 Schema 含不属于原商品的 SkuId，已阻止整版编辑")
+    response = get("jdo-product-publish", "/rest/sp-product/v0/product-schemas",
+                   {"scene": "pop", "lastCategoryId": int(target_category), "productId": product_id})
+    data = response.get("data")
+    if isinstance(data, list) and len(data) == 1:
+        item = data[0]
+        if isinstance(item, str):
+            data = json.loads(item)
+        elif isinstance(item, dict) and "componentList" in item:
+            data = item
+    if isinstance(data, dict):
+        if any(field in data and str(data[field]) != expected for field, expected in (
+                ("productId", str(product_id)), ("lastCategoryId", target_category))):
+            raise JdoError("官方模板不属于本次商品和目标类目，已阻止整版编辑")
+        data = data.get("componentList")
+    if not isinstance(data, list) or not data:
+        raise JdoError("未取得官方目标类目模板，已阻止整版编辑")
+    group = next((row for row in data if row.get("componentCode") == "SKUS"), {})
+    required = {"SkuId", "SkuUUid"}
+    rows = group.get("value") or []
+    if current_ids - existing_ids:
+        return True
+    if rows:
+        return any(not required <= {item.get("componentCode") for item in row.get("value") or []
+                                    if item.get("value") is not None and str(item["value"]).strip()} for row in rows)
+    return not required <= {item.get("componentCode") for item in group.get("childrenComponents") or []}
 
 
 def configure_jdo_profile(profile: str) -> str:
@@ -249,17 +345,31 @@ def _invoke_with_official_cli(
 
 
 def run_jdo_large(
-    *, url: str, method: str, body_path: Path, skill_id: str,
-    params: dict[str, Any] | None = None, yes: bool = False,
+    *, url: str, method: str, body_path: Path | None = None, body_text: str | None = None, skill_id: str,
+    params: dict[str, Any] | None = None, yes: bool = False, confirm_sku_rebuild: str = "",
+    before_full_edit_submit: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     profile = active_jdo_profile()
     if method.upper() not in {"GET", "HEAD", "OPTIONS"}:
         recheck_verified_jdo_store()
     import jdo_bridge_probe as probe
 
-    body_text = Path(body_path).read_text(encoding="utf-8") if body_path else None
+    if body_path is not None:
+        if body_text is not None:
+            raise ValueError("请提供单一请求体来源")
+        body_text = Path(body_path).read_bytes().decode("utf-8")
+    if method.upper() == "POST" and url.rstrip("/") == "/rest/sp-product/v0/product-applies":
+        payload = json.loads(body_text or "{}")
+        product_apply = payload.get("productApplyDTO") or {}
+        if product_apply.get("productId"):
+            validate_full_edit_schema(payload, body_text, confirm_sku_rebuild=confirm_sku_rebuild,
+                                      check_target_template=True)
+            # Send the exact checked text even on the large-body route.
+            body_path = None
     if not probe.needs_bridge(body_text):
         # Small request: the official CLI takes it on the command line. No system Python, no runtime extraction.
+        if before_full_edit_submit:
+            before_full_edit_submit()
         return _invoke_with_official_cli(
             url=url, method=method, body=body_text, skill_id=skill_id, params=params, yes=yes, profile=profile)
     python312 = probe.find_bridge_python()
@@ -274,7 +384,7 @@ def run_jdo_large(
     request_path.write_text(json.dumps({
         "url": url,
         "method": method,
-        "bodyFile": str(body_path.resolve()),
+        **({"bodyFile": str(body_path.resolve())} if body_path is not None else {"body": body_text}),
         "params": params,
         "skillId": skill_id,
         "requestIdentity": "vender",
@@ -285,6 +395,8 @@ def run_jdo_large(
     environment = os.environ.copy()
     environment["JDO_ENV"] = "prod"
     try:
+        if before_full_edit_submit:
+            before_full_edit_submit()
         completed = subprocess.run(
             [str(python312), str(JDO_BRIDGE), "--runtime", str(runtime), "--request", str(request_path)],
             cwd=ROOT,
@@ -307,6 +419,17 @@ def get(skill: str, url: str, params: dict[str, Any] | None = None) -> dict[str,
         arguments += ["--params", json.dumps(params, ensure_ascii=False, separators=(",", ":"))]
     arguments += ["--request-identity", "vender"]
     return run_jdo(arguments)
+
+
+def product_status_code(product: dict[str, Any]) -> int | None:
+    value = product.get("productStatusNew")
+    if value is None:
+        value = product.get("productStatus")
+        if isinstance(value, dict):
+            value = value.get("productStatusNew")
+    if type(value) in (int, str) and re.fullmatch(r"[0-9]+", str(value)):
+        return int(value)
+    return None
 
 
 def verify_configured_store_identity(store_config_path: Path, profile: str) -> dict[str, Any]:
@@ -546,8 +669,6 @@ def validate_image(item: dict[str, Any], path: Path) -> tuple[list[str], list[st
         return [f"图片不存在：{path}"], []
     errors: list[str] = []
     warnings: list[str] = []
-    if path.stat().st_size >= MAX_IMAGE_BYTES:
-        errors.append(f"图片必须小于3MB：{path.name}")
     try:
         with Image.open(path) as image:
             width, height = image.size
@@ -576,6 +697,13 @@ def validate_image(item: dict[str, Any], path: Path) -> tuple[list[str], list[st
             warnings.append(f"detail 高度超过1500px：{path.name} 当前{height}px；仍保留该图片")
         if width * 2 < height:
             warnings.append(f"detail 宽高比小于1:2：{path.name} 当前{width}x{height}；仍保留该图片")
+    if not errors and path.stat().st_size >= MAX_IMAGE_BYTES:
+        try:
+            prepare_upload_image(path)
+        except JdoError as exc:
+            errors.append(str(exc))
+        else:
+            warnings.append(f"上传前压缩至3MB以下：{path.name}，保留原文件与画幅")
     return errors, warnings
 
 
@@ -1211,10 +1339,43 @@ def safe_upload_image_name(name: str) -> str:
     return f"image-{digest}{Path(name).suffix.lower()}"
 
 
+def prepare_upload_image(path: Path) -> tuple[str, bytes]:
+    """Bound uploaded bytes without changing source files, geometry, or transparency."""
+    if path.stat().st_size < MAX_IMAGE_BYTES:
+        source = path.read_bytes()
+        if len(source) < MAX_IMAGE_BYTES:
+            return path.name, source
+    try:
+        with Image.open(path) as source_image:
+            if source_image.format not in IMAGE_FORMATS or getattr(source_image, "is_animated", False):
+                raise JdoError(f"超过3MB的图片格式无法安全压缩：{path.name}")
+            source_image.load()
+            if "A" in source_image.getbands() or "transparency" in source_image.info:
+                target = io.BytesIO()
+                source_image.convert("RGBA").save(target, format="PNG", optimize=True)
+                if target.tell() < MAX_IMAGE_BYTES:
+                    return path.with_suffix(".png").name, target.getvalue()
+            else:
+                image = source_image.convert("RGB")
+                orientation = source_image.getexif().get(274, 1)
+                if orientation != 1:
+                    image.getexif()[274] = orientation
+                metadata = {"exif": image.getexif()} if orientation != 1 else {}
+                for quality in (90, 82, 74, 66, 58, 50, 42):
+                    target = io.BytesIO()
+                    image.save(target, format="JPEG", quality=quality, optimize=True, **metadata)
+                    if target.tell() < MAX_IMAGE_BYTES:
+                        return path.with_suffix(".jpg").name, target.getvalue()
+    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+        raise JdoError(f"无法安全读取并压缩图片：{path.name}") from exc
+    raise JdoError(f"保留画幅和透明通道后仍超过3MB：{path.name}")
+
+
 def upload(zone_id: str, category_id: int, path: Path) -> dict[str, Any]:
+    remote_name, image_bytes = prepare_upload_image(path)
     body = {
-        "imgBase64": base64.b64encode(path.read_bytes()).decode("ascii"),
-        "zoneImageDTO": {"imgName": safe_upload_image_name(path.name), "categoryId": category_id},
+        "imgBase64": base64.b64encode(image_bytes).decode("ascii"),
+        "zoneImageDTO": {"imgName": safe_upload_image_name(remote_name), "categoryId": category_id},
     }
     body_path = JDO_RUNTIME.parent / f"upload-{uuid.uuid4().hex}.json"
     body_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1359,19 +1520,32 @@ def command_validate_jd(args: argparse.Namespace) -> int:
     return 0 if not strong else 2
 
 
-def submit_product_once(body: Path, output: Path) -> dict[str, Any]:
+def submit_product_once(body: Path, output: Path, *, confirm_sku_rebuild: str = "",
+                        checked_request: str | None = None) -> dict[str, Any]:
     """Reuse matrix publishing's persisted unknown-write guard for direct entrances."""
     import matrix_listing as matrix
     state_path = Path(body).with_name(Path(body).stem + ".submit-state.json")
     matrix.publish_guard(load_json(state_path) if state_path.exists() else {})
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
-    payload_sha=hashlib.sha256(Path(body).read_bytes()).hexdigest()
-    matrix.save_json_atomic(state_path, {"stage":"SUBMITTING","payloadSha256":payload_sha})
-    response = run_jdo_large(
-        url="/rest/sp-product/v0/product-applies", method="POST", body_path=body,
-        skill_id="jdo-product-publish", yes=True,
-    )
+    body_bytes = Path(body).read_bytes()
+    if checked_request is not None and body_bytes != checked_request.encode("utf-8"):
+        raise JdoError("整版编辑请求内容已变化，请重新核对并确认")
+    payload = json.loads(body_bytes)
+    payload_sha=hashlib.sha256(body_bytes).hexdigest()
+    def mark_submitting():
+        matrix.save_json_atomic(state_path, {"stage":"SUBMITTING","payloadSha256":payload_sha})
+
+    request_source = {"body_path": body}
+    if (payload.get("productApplyDTO") or {}).get("productId"):
+        request_source["before_full_edit_submit"] = mark_submitting
+        if checked_request is not None:
+            request_source.pop("body_path")
+            request_source.update(body_text=checked_request, confirm_sku_rebuild=confirm_sku_rebuild)
+    else:
+        mark_submitting()
+    response = run_jdo_large(url="/rest/sp-product/v0/product-applies", method="POST",
+                             skill_id="jdo-product-publish", yes=True, **request_source)
     matrix.save_json_atomic(output, response)
     data = response.get("data") or {}
     matrix.save_json_atomic(state_path, {
@@ -1405,6 +1579,8 @@ def command_publish(args: argparse.Namespace) -> int:
     marker = args.body.with_name(args.body.stem + ".submit-state.json")
     matrix.publish_guard(load_json(marker) if marker.is_file() else {})
     payload = load_json(args.body)
+    if (payload.get("productApplyDTO") or {}).get("productId"):
+        raise JdoError("已有商品整版编辑请用 edit-product")
     check_publish_body(payload)
     response = submit_product_once(args.body, args.output)
     print(json.dumps({"ok": True, "data": response.get("data"), "output": str(args.output)}, ensure_ascii=False, indent=2))
@@ -1414,45 +1590,23 @@ def command_publish(args: argparse.Namespace) -> int:
 def command_edit_product(args: argparse.Namespace) -> int:
     if args.confirm != "EDIT_EXISTING_PRODUCT":
         raise JdoError("整版编辑已有商品必须传 --confirm EDIT_EXISTING_PRODUCT")
-    body = load_json(args.body)
+    request_text = args.body.read_bytes().decode("utf-8")
+    body = json.loads(request_text)
     product_apply = body.get("productApplyDTO") or {}
     if int(product_apply.get("productId") or 0) != args.product_id:
         raise JdoError("编辑请求中的productId与命令参数不一致")
     if int(product_apply.get("saveActionType") or 0) != 0:
         raise JdoError("整版编辑必须使用saveActionType=0保持商品状态不变")
-    schema = json.loads(str(body.get("schema") or "[]"))
-    sku_components = next(
-        (item.get("value") or [] for item in schema if item.get("componentCode") == "SKUS"),
-        [],
-    )
-    if not sku_components:
-        raise JdoError("编辑Schema缺少SKU集合")
-    sku_ids = []
-    for sku in sku_components:
-        if any(item.get("componentCode") == "SkuStockNum" for item in sku.get("value") or []):
-            raise JdoError("已有商品整版编辑禁止携带SkuStockNum；请用库存专用接口单独设置")
-        sku_id_component = next(
-            (item for item in sku.get("value") or [] if item.get("componentCode") == "SkuId"),
-            None,
-        )
-        if not sku_id_component:
-            raise JdoError("编辑Schema存在未携带SkuId的SKU，已阻止提交")
-        sku_ids.append(int(sku_id_component["value"]))
-    if len(set(sku_ids)) != len(sku_ids):
-        raise JdoError("编辑Schema中的SkuId重复")
-    response = run_jdo_large(
-        url="/rest/sp-product/v0/product-applies",
-        method="POST",
-        body_path=args.body,
-        skill_id="jdo-product-publish",
-        yes=True,
-    )
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(response, ensure_ascii=False, indent=2), encoding="utf-8")
+    confirm_sku_rebuild = getattr(args, "confirm_sku_rebuild", "")
+    sku_rows = validate_full_edit_schema(body, request_text, confirm_sku_rebuild=confirm_sku_rebuild)
+    # Keep externally supplied requests bound to the bytes checked by this command.
+    external = bool(getattr(args, "profile", None))
+    response = submit_product_once(args.body, args.output, confirm_sku_rebuild=confirm_sku_rebuild,
+                                   checked_request=request_text if external else None)
     print(json.dumps({
         "ok": True,
         "productId": args.product_id,
-        "skuCount": len(sku_ids),
+        "skuCount": len(sku_rows),
         "data": response.get("data"),
         "output": str(args.output),
     }, ensure_ascii=False, indent=2))
@@ -1825,8 +1979,8 @@ def command_verify_product(args: argparse.Namespace) -> int:
         errors.append(f"库存接口返回SKU数量不一致：{len(stock_rows)}，预期{len(actual_skus)}")
     if set(stock_counts) != {10000}:
         errors.append(f"SKU库存并非全部为10000：{dict(stock_counts)}")
-    product_status = int((product_info.get("productStatus") or {}).get("productStatusNew") or 0)
-    if product_status != 103:
+    product_status = product_status_code(product_info)
+    if product_status not in (1, 103):
         errors.append(f"商品未处于POP上架状态：{product_status}")
     detail_image_count = str((product_info.get("productDetailDesc") or {}).get("desc") or "").count("<img")
     expected_detail_count = sum(item.get("role") == "detail" for item in manifest.get("images") or [])
@@ -1960,6 +2114,7 @@ def main() -> int:
     edit_product.add_argument("--product-id", type=int, required=True)
     edit_product.add_argument("--output", type=Path, required=True)
     edit_product.add_argument("--confirm", default="")
+    edit_product.add_argument("--confirm-sku-rebuild", default="", metavar="FINGERPRINT")
     edit_product.set_defaults(handler=command_edit_product, requires_jdo=True)
     build_shared_image_update = commands.add_parser("build-shared-image-update")
     build_shared_image_update.add_argument("--profile", required=True)
