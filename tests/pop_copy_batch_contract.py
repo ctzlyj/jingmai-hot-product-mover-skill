@@ -57,6 +57,27 @@ def check_batch_observation(batches):
             api.matrix.read_apply.assert_not_called()
 
 
+def check_batch_audit_counts(batches):
+    """Count live effectiveness within passed audits, never infer an original from a different ID."""
+    with tempfile.TemporaryDirectory(prefix="pop-audit-counts-") as temp:
+        root = Path(temp)
+        ids = ["701", "702", "703", "704", "705"]
+        scope = {"sourceShop": {}, "targetShop": {}, "sourceProductIds": ids, "pilotId": ids[0]}
+        for pid, stage, state, code in zip(ids, ("audit-passed", "online-effective", "submitted",
+                                                "rejected", "audit-passed"),
+                                           ("unknown", "unknown", "pending", "rejected", "unknown"),
+                                           (2, 2, 1, 3, 2)):
+            check = {"status":"compared-fields-match", "auditState":state, "applicationStage":stage,
+                     "applicationStatus":{"applyId":"999" if pid=="705" else pid, "draftComputeStatus":code}}
+            row = {"status":"submitted", "sourceProductId":pid, "targetProductId":"1"+pid,
+                   "sourceSkuCount":1, "applyId":pid, "comparison":check}
+            save(batches._record_path(root, pid), row)
+        report = batches._report(root, "fixture", scope)
+        assert report["unverifiedAuditCount"] == 1, report["unverifiedAuditCount"]
+        assert report["passedAuditCount"] == 2 and report["onlineEffectiveCount"] == 1
+        assert report["pendingAuditCount"] == report["rejectedAuditCount"] == 1
+
+
 def run(root, entry=None):
     import pop_copy_contract as support
     merchant = (root / "scripts/merchant.py").is_file()
@@ -84,6 +105,7 @@ def run(root, entry=None):
             from pop_copy import pop_copy_pairing as pairing, shop_copy_batch as batches
 
         check_batch_observation(batches)
+        check_batch_audit_counts(batches)
 
         def call(action, *args):
             proc = subprocess.run([*prefix, action, *map(str, args)], env=env, capture_output=True, text=True,
