@@ -28,19 +28,20 @@ def read_rejection(product_id: int, *, apply_id=None, detail=None) -> dict[str, 
             detail = jingmai.get(
                 "jdo-product-update",
                 "/rest/sp-product/v0/product-apply/{applyId}",
-                {"applyId": str(apply_id or product_id), "scene": "pop"},
+                {"applyId": str(product_id if apply_id is None else apply_id), "scene": "pop"},
             ).get("data") or {}
     except jingmai.JdoError:
         return None
     apply_info = detail.get("applyInfo") or {}
     returned_pid = (detail.get("productInfo") or {}).get("productId")
+    # The lookup argument is not evidence of the identity returned by the platform.
+    bound_id = apply_info.get("applyId") or None
     if (str(returned_pid) != str(product_id)
-            or (apply_id and apply_info.get("applyId") is not None and str(apply_info["applyId"]) != str(apply_id))):
+            or (apply_id is not None and (bound_id is None or str(bound_id) != str(apply_id)))):
         return None
     draft_status = int(apply_info.get("draftComputeStatus") or 0)
     if draft_status != 3:
         return None
-    bound_id = apply_info.get("applyId") or apply_id
     rejection = {
         "draftComputeStatus": draft_status,
         "bossAuditStatus": int(apply_info.get("bossAuditStatus") or 0),

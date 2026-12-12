@@ -257,6 +257,27 @@ def publication_directory(root):
     return publication_attempts(root)[-1]
 
 
+def _approved_stage(row, hold):
+    """A matched product by itself says nothing about which application was approved."""
+    comparison=row.get('comparison') or {}
+    stage=comparison.get('applicationStage')
+    observed=comparison.get('applicationStatus') or {}
+    if (stage not in ('audit-passed','online-effective') or comparison.get('auditState') in ('pending','rejected')
+            or str(observed.get('draftComputeStatus'))!='2'):
+        return None
+    expected=row.get('applyId')
+    if hold.get('reason')=='application-rejected' and hold.get('sourceProductId')==row.get('sourceProductId'):
+        if hold.get('targetProductId') and str(hold['targetProductId'])!=str(row.get('targetProductId')):
+            return None
+        if hold.get('applyId'):
+            if expected and str(expected)!=str(hold['applyId']):
+                return None
+            expected=hold['applyId']
+    if re.fullmatch('[1-9][0-9]*',str(expected)) and str(observed.get('applyId'))==str(expected):
+        return stage
+    return None
+
+
 def _report(root, batch, scope):
     from .owned_product_copy import _digest
     rows=[read_json(_record_path(root,pid),{'sourceProductId':pid,'status':'not-started'}) for pid in scope['sourceProductIds']]
@@ -282,9 +303,13 @@ def _report(root, batch, scope):
     assignments=Counter(str(row['targetProductId']) for row in rows if row.get('targetProductId'))
     conflicts={str(row['targetProductId']) for row in rows if row.get('targetProductId') and row['status']=='mapping-conflict'}
     unique={tid for tid,count in assignments.items() if count==1}-conflicts
-    reports=[row['comparison'] for row in rows if row.get('comparison') and str(row.get('targetProductId')) in unique]
+    hold=read_json(root/'hold.json',{})
+    mapped=[row for row in rows if row.get('comparison') and str(row.get('targetProductId')) in unique]
+    reports=[row['comparison'] for row in mapped]
     sale_counts=Counter(r.get('saleState') for r in reports)
     audit_counts=Counter(r.get('auditState') for r in reports)
+    stages=Counter(_approved_stage(row,hold) for row in mapped)
+    passed=stages['audit-passed']+stages['online-effective']
     evidence=[r['merchantCodeCoverage'] for r in reports if r.get('merchantCodeCoverage')]
     known=[r['sourceSkuCount'] for r in rows if type(r.get('sourceSkuCount')) is int]
     code_counts={k:sum(e.get(k,0) for e in evidence) for k in ('independentlyPaired','verified','different')}
@@ -298,11 +323,12 @@ def _report(root, batch, scope):
             'onSaleCount':sale_counts['on-sale'],'notOnSaleCount':sale_counts['not-on-sale'],
             'unverifiedSaleCount':len(unique)-sale_counts['on-sale']-sale_counts['not-on-sale'],
             'pendingAuditCount':audit_counts['pending'],'rejectedAuditCount':audit_counts['rejected'],
-            'unverifiedAuditCount':len(unique)-audit_counts['pending']-audit_counts['rejected'],
+            'passedAuditCount':passed,'onlineEffectiveCount':stages['online-effective'],
+            'unverifiedAuditCount':len(unique)-audit_counts['pending']-audit_counts['rejected']-passed,
             'comparedProductsMatch':sum(r.get('status')=='compared-fields-match' for r in reports),
             'codeCoverage':code_counts,
             'phase':read_json(root/'phase.json',{}).get('phase'),'stop':read_json(root/'stop.json',{}),
-            'hold':read_json(root/'hold.json',{}),'categoryHolds':read_json(root/'category-holds.json',{}),
+            'hold':hold,'categoryHolds':read_json(root/'category-holds.json',{}),
             'scopeFile':str(root/'scope.json')}
 
 
@@ -359,7 +385,9 @@ def _observe(api, single, folder, frozen, target, args, prior):
             product_id=int(pid),task=args.task,apply_id=None,delivery_evidence=args.delivery_evidence))
     except (api.api.JdoError,api.matrix.MatrixError,ValueError,KeyError,OSError):
         compared={'status':'awaiting-readback','nextAction':'按当前目标店与已有商品编号继续只读核对。'}
-    if compared.get('auditState') not in ('pending','rejected'):
+    # An application-only read would discard a verified live-product comparison.
+    if (compared.get('auditState') not in ('pending','rejected')
+            and compared.get('applicationStage') not in ('audit-passed','online-effective')):
         try:
             lookup=prior.get('applyId') or pid
             apply=api.matrix.read_apply(lookup)
@@ -723,6 +751,12 @@ def dispatch(args, api):
                 if (phase!='draft' and held.get('active') and held.get('reason')=='repeated-official-permission-refusal'
                         and (not recovering_permission or _block_reason(row))):
                     break
+                # Preserve the original hold even if the next read reports a different issue.
+                if (phase!='draft' and held.get('active') and held.get('sourceProductId')==pid
+                        and held.get('reason')=='application-rejected'
+                        and (not _approved_stage(row,held)
+                             or (row.get('comparison') or {}).get('status')!='compared-fields-match')):
+                    break
                 refusal=_category_refusal(row) if phase!='draft' else None
                 if refusal and category:
                     category_holds[category]={**refusal,'active':True,'sourceProductId':pid,'checkedAt':row['checkedAt']}
@@ -739,7 +773,12 @@ def dispatch(args, api):
                     atomic_json(root/'category-holds.json',category_holds)
                 reason=_block_reason(row)
                 if phase!='draft' and reason:
-                    atomic_json(root/'hold.json',{'active':True,'sourceProductId':pid,'reason':reason,'checkedAt':row['checkedAt']})
+                    hold={'active':True,'sourceProductId':pid,'reason':reason,'checkedAt':row['checkedAt']}
+                    if reason=='application-rejected':
+                        observed=row['comparison'].get('applicationStatus') or {}
+                        hold.update(applyId=row.get('applyId') or observed.get('applyId'),
+                                    targetProductId=row.get('targetProductId'))
+                    atomic_json(root/'hold.json',hold)
                     break
                 if phase!='draft' and held.get('active') and (held.get('sourceProductId')==pid or recovering_permission):
                     if row['status'] not in ('submitted','existing-target-for-comparison'):

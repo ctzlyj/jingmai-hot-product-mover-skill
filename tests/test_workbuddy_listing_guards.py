@@ -90,9 +90,27 @@ class ReceiptAndUploadTests(unittest.TestCase):
     def test_rejection_scope_keeps_pop_compliance_parameters(self):
         detail = {"productInfo": {"productId": 551}, "applyInfo": {"applyId": "123", "draftComputeStatus": 3}}
         with patch.object(listing, "get", return_value={"data": []}) as call:
-            read_rejection(551, apply_id="123", detail=detail)
+            result = read_rejection(551, apply_id=123, detail=detail)
+        self.assertEqual(result["applyId"], "123")
         self.assertEqual(call.call_args.args[2]["queryScene"], "pop")
         self.assertEqual(call.call_args.args[2]["sourceLabel"], 1001)
+
+    def test_rejection_requires_both_product_and_application_identity(self):
+        for pid, fields in ((551, {}), (551, {"applyId": None}), (551, {"applyId": ""}),
+                            (551, {"applyId": 456}), (552, {"applyId": 123})):
+            detail = {"productInfo": {"productId": pid}, "applyInfo": {"draftComputeStatus": 3, **fields}}
+            with self.subTest(pid=pid, fields=fields), patch.object(listing, "get", return_value={"data": []}) as get:
+                self.assertIsNone(read_rejection(551, apply_id="123", detail=detail))
+                get.assert_not_called()
+
+    def test_product_only_rejection_keeps_unbound_reason_separate(self):
+        detail = {"productInfo": {"productId": 551}, "applyInfo": {"draftComputeStatus": 3, "auditReason": "fixture"}}
+        with patch.object(listing, "get", return_value={"data": []}):
+            result = read_rejection(551, detail=detail)
+        self.assertNotIn("applyId", result)
+        self.assertNotIn("auditReason", result)
+        self.assertEqual(result["latestProductReview"]["auditReason"], "fixture")
+        self.assertFalse(result["latestProductReview"]["originalApplicationVerified"])
 
     def test_oversized_opaque_upload_preserves_geometry_and_original(self):
         with tempfile.TemporaryDirectory() as temp:

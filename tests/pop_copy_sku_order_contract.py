@@ -80,13 +80,29 @@ def fixture_cli():
     params = json.loads(flag("--params")) if "--params" in args else {}
     source = profile == "fixture-source"
     shop = 11 if source else 12
-    detail = product(source, (directory / "case").read_text(encoding="utf8"))
+    case = (directory / "case").read_text(encoding="utf8")
+    detail = product(source, case)
     result = {"success": True}
     if path.endswith("/venderinfo"):
         data = {"venderId": shop + 100, "shopBaseInfo": {"shopId": shop, "shopName": profile, "type": 0, "status": 1}}
     elif path.endswith("/products/{productId}"):
         assert params["productId"] == detail["productInfo"]["productId"]
         data = detail
+        if case.startswith("receipt-"):
+            data["applyInfo"] = {"applyId": 900 if case == "receipt-live" else 901,
+                                 "draftComputeStatus": 2, "violationCount": 0}
+    elif path.endswith("/product-apply/{applyId}"):
+        assert not source and params["applyId"] == "900"
+        data = detail
+        data["applyInfo"] = {"applyId": 900, "draftComputeStatus": 2, "violationCount": 0}
+        if case == "receipt-pending":
+            data["applyInfo"]["draftComputeStatus"] = 1
+        elif case == "receipt-wrong":
+            data["applyInfo"]["applyId"] = 901
+        elif case == "receipt-no-id":
+            del data["applyInfo"]["applyId"]
+        elif case == "receipt-other-product":
+            data["productInfo"]["productId"] = 803
     elif path.endswith("/sku-stocks"):
         requested = set(params["skuIdList"])
         data = [{k: r[k] for k in ("productId", "skuId", "stockNum")} for r in detail["skuList"] if r["skuId"] in requested]
@@ -237,6 +253,30 @@ def run(root, prefix=None, merchant_root=None):
             else:
                 assert finish["status"] in ("different", "needs-evidence") and not result["ok"], (case, finish, result)
             outcomes[case] = {"finishOrder": finish["status"], "productMatches": result["ok"]}
+
+        # A newer application on the live target is not evidence for our original submission.
+        publication = path.parents[2] / "publication"
+        assert publication.resolve().is_relative_to(state.resolve())
+        publication.mkdir(exist_ok=True)
+        receipt = publication / "result.json"
+        assert not receipt.exists()
+        save(receipt, {"success": True, "data": {"productId": 802, "applyId": "900"}})
+        for case, expected in (("receipt-pending", "submitted"), ("receipt-approved", "audit-passed"),
+                               ("receipt-wrong", "unknown"), ("receipt-no-id", "unknown"),
+                               ("receipt-other-product", "unknown"), ("receipt-live", "online-effective")):
+            case_file.write_text(case, encoding="utf8")
+            result = call("compare", *task, *flags["target"], "--product-id", "802")
+            report = json.loads(Path(result["reportFile"]).read_text(encoding="utf8"))
+            assert report["applicationStage"] == expected, (case, report["applicationStage"])
+            assert result["applicationStage"] == expected, case
+            assert result["applicationStatus"] == report["applicationStatus"]
+            assert result["saleState"] == "on-sale" and result["status"] == "compared-fields-match"
+            if expected == "unknown":
+                assert result["applicationStatus"] == {"lookupId": "900"}
+            else:
+                assert str(result["applicationStatus"]["applyId"]) == "900"
+            outcomes[case] = {"applicationStage": result["applicationStage"]}
+        receipt.unlink()
         case_file.write_text("source-missing-order", encoding="utf8")
         changed = call("freeze", *flags["source"], *flags["target"], "--product-id", "701")
         assert changed["revision"] != frozen["revision"]

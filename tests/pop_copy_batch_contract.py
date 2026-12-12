@@ -38,6 +38,46 @@ def fixture():
     print(json.dumps(result))
 
 
+def check_batch_observation(batches):
+    """A second, application-only read cannot attest to the live product."""
+    from unittest.mock import Mock
+
+    prior = {"status": "submitted", "targetProductId": "802", "applyId": "900"}
+    args = argparse.Namespace(task="fixture", delivery_evidence=None)
+    for stage in ("online-effective", "audit-passed", "unknown"):
+        api = Mock()
+        api.compare.return_value = {"auditState": "unknown", "applicationStage": stage}
+        api.application_observation.return_value = {"applicationStage": "audit-passed"}
+        result = batches._observe(api, None, None, {}, {}, args, prior)
+        if stage == "unknown":
+            api.matrix.read_apply.assert_called_once_with("900")
+            assert result["comparison"]["applicationStage"] == "audit-passed"
+        else:
+            assert result["comparison"]["applicationStage"] == stage
+            api.matrix.read_apply.assert_not_called()
+
+
+def check_batch_audit_counts(batches):
+    """Count live effectiveness within passed audits, never infer an original from a different ID."""
+    with tempfile.TemporaryDirectory(prefix="pop-audit-counts-") as temp:
+        root = Path(temp)
+        ids = ["701", "702", "703", "704", "705"]
+        scope = {"sourceShop": {}, "targetShop": {}, "sourceProductIds": ids, "pilotId": ids[0]}
+        for pid, stage, state, code in zip(ids, ("audit-passed", "online-effective", "submitted",
+                                                "rejected", "audit-passed"),
+                                           ("unknown", "unknown", "pending", "rejected", "unknown"),
+                                           (2, 2, 1, 3, 2)):
+            check = {"status":"compared-fields-match", "auditState":state, "applicationStage":stage,
+                     "applicationStatus":{"applyId":"999" if pid=="705" else pid, "draftComputeStatus":code}}
+            row = {"status":"submitted", "sourceProductId":pid, "targetProductId":"1"+pid,
+                   "sourceSkuCount":1, "applyId":pid, "comparison":check}
+            save(batches._record_path(root, pid), row)
+        report = batches._report(root, "fixture", scope)
+        assert report["unverifiedAuditCount"] == 1, report["unverifiedAuditCount"]
+        assert report["passedAuditCount"] == 2 and report["onlineEffectiveCount"] == 1
+        assert report["pendingAuditCount"] == report["rejectedAuditCount"] == 1
+
+
 def run(root, entry=None):
     import pop_copy_contract as support
     merchant = (root / "scripts/merchant.py").is_file()
@@ -58,11 +98,14 @@ def run(root, entry=None):
             root = state / "skills/heideng-ops-agent-merchant"
             prefix = [sys.executable, str(root / "scripts/merchant.py"), "--state", str(state), "run", "shop-copy", "--"]
             sys.path.insert(0, str(root))
-            from heideng_merchant import pop_copy_pairing as pairing
+            from heideng_merchant import pop_copy_pairing as pairing, shop_copy_batch as batches
         else:
             prefix = entry or [sys.executable, str(root / "scripts/jd_product_pipeline.py"), "shop-copy"]
             sys.path.insert(0, str(root / "scripts"))
-            from pop_copy import pop_copy_pairing as pairing
+            from pop_copy import pop_copy_pairing as pairing, shop_copy_batch as batches
+
+        check_batch_observation(batches)
+        check_batch_audit_counts(batches)
 
         def call(action, *args):
             proc = subprocess.run([*prefix, action, *map(str, args)], env=env, capture_output=True, text=True,
