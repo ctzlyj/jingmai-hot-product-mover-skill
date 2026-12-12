@@ -38,6 +38,25 @@ def fixture():
     print(json.dumps(result))
 
 
+def check_batch_observation(batches):
+    """A second, application-only read cannot attest to the live product."""
+    from unittest.mock import Mock
+
+    prior = {"status": "submitted", "targetProductId": "802", "applyId": "900"}
+    args = argparse.Namespace(task="fixture", delivery_evidence=None)
+    for stage in ("online-effective", "audit-passed", "unknown"):
+        api = Mock()
+        api.compare.return_value = {"auditState": "unknown", "applicationStage": stage}
+        api.application_observation.return_value = {"applicationStage": "audit-passed"}
+        result = batches._observe(api, None, None, {}, {}, args, prior)
+        if stage == "unknown":
+            api.matrix.read_apply.assert_called_once_with("900")
+            assert result["comparison"]["applicationStage"] == "audit-passed"
+        else:
+            assert result["comparison"]["applicationStage"] == stage
+            api.matrix.read_apply.assert_not_called()
+
+
 def run(root, entry=None):
     import pop_copy_contract as support
     merchant = (root / "scripts/merchant.py").is_file()
@@ -58,11 +77,13 @@ def run(root, entry=None):
             root = state / "skills/heideng-ops-agent-merchant"
             prefix = [sys.executable, str(root / "scripts/merchant.py"), "--state", str(state), "run", "shop-copy", "--"]
             sys.path.insert(0, str(root))
-            from heideng_merchant import pop_copy_pairing as pairing
+            from heideng_merchant import pop_copy_pairing as pairing, shop_copy_batch as batches
         else:
             prefix = entry or [sys.executable, str(root / "scripts/jd_product_pipeline.py"), "shop-copy"]
             sys.path.insert(0, str(root / "scripts"))
-            from pop_copy import pop_copy_pairing as pairing
+            from pop_copy import pop_copy_pairing as pairing, shop_copy_batch as batches
+
+        check_batch_observation(batches)
 
         def call(action, *args):
             proc = subprocess.run([*prefix, action, *map(str, args)], env=env, capture_output=True, text=True,

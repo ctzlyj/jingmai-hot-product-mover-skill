@@ -359,7 +359,9 @@ def _observe(api, single, folder, frozen, target, args, prior):
             product_id=int(pid),task=args.task,apply_id=None,delivery_evidence=args.delivery_evidence))
     except (api.api.JdoError,api.matrix.MatrixError,ValueError,KeyError,OSError):
         compared={'status':'awaiting-readback','nextAction':'按当前目标店与已有商品编号继续只读核对。'}
-    if compared.get('auditState') not in ('pending','rejected'):
+    # An application-only read would discard a verified live-product comparison.
+    if (compared.get('auditState') not in ('pending','rejected')
+            and compared.get('applicationStage') not in ('audit-passed','online-effective')):
         try:
             lookup=prior.get('applyId') or pid
             apply=api.matrix.read_apply(lookup)

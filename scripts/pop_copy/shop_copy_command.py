@@ -683,7 +683,7 @@ def application_observation(pid, apply_id=None, detail=None):
     if any(k in row and str(row[k])!=str(store.get(k,'')) for row in (detail,product,info) for k in ('shopId','venderId')):
         raise ValueError('原申请中的店铺标识与当前目标店不符')
     if str(product.get('productId')) != str(pid) or (
-            apply_id and info.get('applyId') and str(info['applyId']) != str(apply_id)):
+            apply_id is not None and str(info.get('applyId')) != str(apply_id)):
         raise ValueError('审核回执没有对应到本次目标商品和申请')
     status = {k:info[k] for k in ('applyId','draftComputeStatus','applyStatus','keeperStatus','violationCount') if k in info}
     status['lookupId'] = str(lookup)
@@ -768,13 +768,13 @@ def compare(root, folder, frozen, target, args):
     report['applicationStage'] = application_stage(
         application, online_verified=bool(matched and report['saleState']=='on-sale'
                                            and report['status']=='compared-fields-match'))
-    if (not args.apply_id and original_id and report['auditState'] in ('pending','rejected')
-            and str(report['applicationStatus'].get('applyId')) != str(original_id)):
-        # The live product can expose a different, newer application. Look up the original receipt.
+    if not args.apply_id and original_id and not matched:
+        # Even a successful review may belong to a newer application on the same product.
+        # A separate application lookup establishes review status only, never live effectiveness.
         report.update(auditState='unknown',applicationStage='unknown',applicationStatus={'lookupId':str(original_id)})
         try:
             report.update(application_observation(pid,original_id))
-        except (api.JdoError,matrix.MatrixError,KeyError,ValueError):
+        except (api.JdoError,matrix.MatrixError,KeyError,ValueError,OSError):
             pass
     elif args.apply_id or report['auditState']=='rejected':
         report.update(application_observation(pid,args.apply_id or original_id,detail))
@@ -788,7 +788,8 @@ def compare(root, folder, frozen, target, args):
             mismatches.append({'field':c['field'],'source':str(c.get('source',c.get('sourceValue')))[:120],
                                'target':str(c.get('target',c.get('targetValue')))[:120]})
     return {k:report[k] for k in ('status','sourceProductId','targetProductId','sourcePlatformStatus','platformStatus','readbackView',
-                                  'consumerPageStatus','buyerPurchaseStatus','packagingListStatus','readbackScope','applicationStatus','saleState','auditState','checkedAt','readGaps')} | {
+                                  'consumerPageStatus','buyerPurchaseStatus','packagingListStatus','readbackScope','applicationStatus',
+                                  'applicationStage','saleState','auditState','checkedAt','readGaps')} | {
             **{k:report[k] for k in ('latestProductReview',) if k in report},
             'rejection':report.get('rejection'),'buyerEvidence':'本次核对的是后台商品和库存。买家在特定地区、规格或预售条件下能否下单，需对应前台证据。',
             'merchantCodeCoverage':report.get('merchantCodeCoverage'), 'matchedSkuCount':len(report['skuPairs']),
