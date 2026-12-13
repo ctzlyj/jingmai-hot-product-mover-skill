@@ -380,7 +380,9 @@ def _prepare_package(root,reference,*,confirm,digest):
  if confirm!='PREPARE_PHOTO_LISTING':raise ValueError('Image upload and platform validation require --confirm PREPARE_PHOTO_LISTING after preview')
  root=Path(root);m=check_review(root,digest)
  if not (m.get('imageReview') or {}).get('ok') or m['imageReview'].get('digest')!=digest or m.get('qualityProblems'):raise ValueError('User must accept current image identity/text before platform preparation')
- if m.get('productId') or load(root/'state.json',{}).get('status') in ('SUBMITTING','UNKNOWN','SUCCEEDED'):raise ReconcileRequired('Reconcile the existing submission first')
+ if (m.get('productId') or m.get('applyId') or (root/'.publish/publish-response.json').exists()
+     or load(root/'state.json',{}).get('status') in ('SUBMITTING','UNKNOWN','SUCCEEDED')):
+  raise ReconcileRequired('Reconcile the existing submission first')
  verify_store(m['store'])
  facts = m.get('facts') or {}
  cli.check_write_brand(facts.get('categoryId'), facts.get('brandId'))
@@ -416,76 +418,203 @@ def _prepare_package(root,reference,*,confirm,digest):
   s=by_key[v['key']];v.update({'spec':s['styleAlias'],'vendorSku':s['vendorSku'],'jdPrice':s['jdPrice'],'stock':s['stock']})
  atomic_json(root/'manifest.json',m);return {'status':m['status'],'reviewDigest':digest,'prepared':contract,'published':False}
 
+_REFUSAL_CODES = {'1010300506','10103001002','99904030007','99904030008'}
+_CREATE_URL = '/rest/sp-product/v0/product-applies'
+
+
+def _store_key(store):
+ return {k:str(store[k]) for k in ('profile','venderId','shopId') if k in store}
+
+
+def _refusal_bound(record,store):
+ return (isinstance(record,dict) and record.get('status')=='REJECTED'
+         and record.get('store')==_store_key(store) and record.get('itemNumber')
+         and re.fullmatch('[a-f0-9]{64}',str(record.get('bodySha256')))
+         and record.get('noIssuedIds') is True and record.get('noPartialResults') is True
+         and not any(record.get(k) for k in ('productId','applyId'))
+         and record.get('platformCodes') and set(record['platformCodes']) <= _REFUSAL_CODES)
+
+
+def _retry_confirmed(root,store,state,prepared):
+ runtime=root/'.publish'
+ refused=load(runtime/'rejection.json',{})
+ evidence=load(runtime/'no-product-evidence.json',{})
+ if (not _refusal_bound(refused,store) or state.get('status')!='REJECTED_CONFIRMED'
+     or state.get('rejectionSha256')!=sha(runtime/'rejection.json')
+     or not evidence or state.get('evidenceSha256')!=sha(runtime/'no-product-evidence.json')
+     or evidence.get('previousStatus')!='REJECTED' or evidence.get('matches')!=[]
+     or evidence.get('bodySha256')!=refused['bodySha256']
+     or prepared.get('itemNumber')!=refused['itemNumber'] or state.get('itemNumber')!=refused['itemNumber']):
+  raise ReconcileRequired('原拒绝或未创建证据未能绑定本店原请求，禁止重新提交')
+
+
+def _reply_data(reply):
+ if not isinstance(reply,dict) or not isinstance(reply.get('data'),dict):
+  raise ReconcileRequired('缺少完整的原平台回执，请只读核对')
+ for part in (reply,reply['data']):
+  if (part.get('success',True) is not True or part.get('ok',True) is not True or part.get('complete',True) is not True
+      or part.get('errorList') or part.get('partial') or part.get('truncated')):
+   raise ReconcileRequired('原平台回执含失败或未决结果，请只读核对')
+ return reply['data']
+
+
+def _id(value):
+ if not re.fullmatch('[1-9][0-9]*',str(value)):
+  raise ReconcileRequired('商品或申请编号无效，请核对原回执')
+ return str(value)
+
+
+def _application(store,pid,aid):
+ reply=cli.get('jdo-product-update','/rest/sp-product/v0/product-apply/{applyId}',
+               {'applyId':_id(aid if aid is not None else pid),'scene':'pop'})
+ apply=_reply_data(reply)
+ product=apply.get('productInfo') or {}
+ info=apply.get('applyInfo') or {}
+ if any(k in row and str(row[k])!=str(store[k]) for row in (apply,product,info)
+        for k in ('shopId','venderId') if k in store):
+  raise ReconcileRequired('申请单店铺与本次核验不一致')
+ if aid is not None:
+  _id(product.get('productId'))
+  if (_id(info.get('applyId'))!=_id(aid)
+      or str(info.get('draftComputeStatus')) not in ('1','2','3')):
+   raise ReconcileRequired('原申请编号或审核状态未核实，请继续回查原单')
+ elif str(info.get('draftComputeStatus'))=='3':
+  raise ReconcileRequired('未绑定原申请编号，不能将当前驳回归于本次提交')
+ if pid is not None and 'productId' in product and _id(product['productId'])!=_id(pid):
+  raise ReconcileRequired('回读申请与本次商品编号不一致')
+ return apply
+
+
 def publish_package(root,*,confirm,digest):
  if confirm!='PUBLISH_TO_JD':raise ValueError('Explicit user confirmation PUBLISH_TO_JD is required')
  root=Path(root);m=check_review(root,digest);runtime=root/'.publish';prepared=load(runtime/'prepared.json')
  if not prepared or prepared.get('reviewDigest')!=digest or sha(runtime/'publish-body.json')!=prepared['bodySha256'] or sha(root/'listing.json')!=prepared['listingSha256']:raise ValueError('Prepared payload no longer matches reviewed materials')
- state_path=root/'state.json';state=load(state_path,{}) or {}
- if m.get('productId') or state.get('status') in ('SUBMITTING','UNKNOWN','SUCCEEDED','REJECTED'):return reconcile_package(root)
- verify_store(m['store']);existing=pipeline.find_existing_product(prepared['itemNumber'])
- if existing:
-  atomic_json(state_path,{'status':'SUBMITTING','itemNumber':prepared['itemNumber'],'productId':int(existing['productId'])});return reconcile_package(root)
- lock_path=root/'.publish.lock'
- try:fd=os.open(lock_path,os.O_CREAT|os.O_EXCL|os.O_WRONLY);os.close(fd)
- except FileExistsError:raise ReconcileRequired('Another publish process owns this package')
- began=time.monotonic()
- try:
-  latest=load(state_path,{}) or {}
-  if latest.get('status') in ('SUBMITTING','UNKNOWN','SUCCEEDED','REJECTED') or read_manifest(root).get('productId'):return reconcile_package(root)
-  check_review(root,digest)
+ state_path=root/'state.json'
+ with package_lock(root,'.publish.lock'):
+  state=load(state_path,{}) or {}
+  m=check_review(root,digest)
+  if (m.get('productId') or m.get('applyId') or state.get('status') in ('SUBMITTING','UNKNOWN','SUCCEEDED','REJECTED')
+      or (runtime/'publish-response.json').exists()):
+   return reconcile_package(root)
+  if state.get('status')=='REJECTED_CONFIRMED':
+   _retry_confirmed(root,m['store'],state,prepared)
+  elif state.get('status') not in (None,'INFORMATION_PENDING') or (runtime/'rejection.json').exists():
+   raise ReconcileRequired('原提交状态不明，请先核对原单')
+  verify_store(m['store']);existing=pipeline.find_existing_product(prepared['itemNumber'])
+  if existing:
+   if existing.get('itemNum')!=prepared['itemNumber']:
+    raise ReconcileRequired('已有候选的货号尚未核实，禁止新建')
+   atomic_json(state_path,{'status':'SUBMITTING','itemNumber':prepared['itemNumber'],'productId':int(_id(existing['productId']))})
+   return reconcile_package(root)
+  began=time.monotonic()
+  if (load(runtime/'prepared.json')!=prepared or sha(runtime/'publish-body.json')!=prepared['bodySha256']
+      or sha(root/'listing.json')!=prepared['listingSha256']):
+   raise ReconcileRequired('核验期间草稿已变化，请重新确认当前资料')
   cli.check_publish_body(load(runtime/'publish-body.json'))
-  atomic_json(state_path,{'status':'SUBMITTING','itemNumber':prepared['itemNumber'],'bodySha256':prepared['bodySha256']})
-  try:response=cli.run_jdo_large(url='/rest/sp-product/v0/product-applies',method='POST',body_path=runtime/'publish-body.json',skill_id='jdo-product-publish',yes=True)
-  except cli.JdoError as e:
-   code=re.match(r'\s*(\d{6,})',str(e))
-   if code:  # the platform answered with an error code: an explicit refusal, not a lost response
-    reason=str(e)[:600];record={'status':'REJECTED','itemNumber':prepared['itemNumber'],'bodySha256':prepared['bodySha256'],'reason':reason,'at':time.strftime('%Y-%m-%dT%H:%M:%S')}
-    atomic_json(state_path,record);atomic_json(runtime/'rejection.json',record)
-    raise ReconcileRequired('Platform explicitly rejected the submission ('+reason[:200]+'); fix the cause, then run confirm-not-created (read-only remote check) before any new submission') from None
-   atomic_json(state_path,{'status':'UNKNOWN','itemNumber':prepared['itemNumber'],'bodySha256':prepared['bodySha256']});raise ReconcileRequired('Product submission outcome unknown; query by technical item number') from None
-  except Exception:
-   atomic_json(state_path,{'status':'UNKNOWN','itemNumber':prepared['itemNumber'],'bodySha256':prepared['bodySha256']});raise ReconcileRequired('Product submission outcome unknown; query by technical item number') from None
-  atomic_json(runtime/'publish-response.json',response);data=response.get('data') or {}
-  if not data.get('productId'):raise ReconcileRequired('No product ID returned; reconcile by item number before any retry')
-  m['productId']=int(data['productId']);m['applyId']=str(data.get('applyId') or data['productId']);m['status']='PUBLISHED_UNVERIFIED';m['timings']['publishSeconds']=round(time.monotonic()-began,2)
-  atomic_json(root/'manifest.json',m);atomic_json(state_path,{'status':'SUCCEEDED','itemNumber':prepared['itemNumber'],'productId':m['productId'],'bodySha256':prepared['bodySha256']});return verify_package(root)
- finally:lock_path.unlink(missing_ok=True)
+  intent={'status':'SUBMITTING','itemNumber':prepared['itemNumber'],'bodySha256':prepared['bodySha256'],
+          'store':_store_key(m['store'])}
+  atomic_json(state_path,intent)
+  try:response=cli.run_jdo_large(url=_CREATE_URL,method='POST',body_path=runtime/'publish-body.json',skill_id='jdo-product-publish',yes=True)
+  except Exception as exc:
+   codes=getattr(exc,'platform_codes',[])
+   if (isinstance(exc,cli.JdoError) and getattr(exc,'platform_call',None)==('POST',_CREATE_URL)
+       and getattr(exc,'no_issued_ids',False) is True and getattr(exc,'no_partial_results',False) is True
+       and codes and set(codes)<=_REFUSAL_CODES):
+    record={**intent,'status':'REJECTED','platformCodes':codes,'noIssuedIds':True,'noPartialResults':True,
+            'reason':str(exc)[:600],'at':time.strftime('%Y-%m-%dT%H:%M:%S')}
+    atomic_json(runtime/'rejection.json',record);atomic_json(state_path,record)
+    raise ReconcileRequired('平台明确拒绝了原请求，请核对拒绝原因并确认原单未创建后再处理') from None
+   atomic_json(state_path,{**intent,'status':'UNKNOWN'})
+   raise ReconcileRequired('提交结果不明，仅可核对原请求，禁止重新提交') from None
+  atomic_json(runtime/'publish-response.json',response)
+  data=_reply_data(response)
+  if data.get('applyId') is not None:
+   intent['applyId']=_id(data['applyId'])
+  if not data.get('productId'):
+   atomic_json(state_path,intent)
+   raise ReconcileRequired('尚未取得商品编号，保留原申请并继续只读回查')
+  m['productId']=int(_id(data['productId']))
+  if 'applyId' in intent:m['applyId']=intent['applyId']
+  m['status']='PUBLISHED_UNVERIFIED';m['timings']['publishSeconds']=round(time.monotonic()-began,2)
+  atomic_json(root/'manifest.json',m)
+  atomic_json(state_path,{**intent,'status':'SUCCEEDED','productId':m['productId']})
+ return verify_package(root)
+
 
 def confirm_not_created(root,*,reason):
- """Read-only proof that nothing was created, required before re-submitting after REJECTED/UNKNOWN."""
- root=Path(root);m=read_manifest(root);state_path=root/'state.json';state=load(state_path,{}) or {}
- if state.get('status') not in ('UNKNOWN','REJECTED'):raise ValueError('Only an UNKNOWN or REJECTED submission needs this check')
- if not str(reason or '').strip():raise ValueError('Write why the previous submission failed (platform text or cause)')
- verify_store(m['store']);prepared=load(root/'.publish/prepared.json',{}) or {}
- item=state.get('itemNumber') or prepared.get('itemNumber') or ''
- by_item=[existing for existing in [pipeline.find_existing_product(item)] if existing] if item else []
- title=(m.get('facts') or {}).get('title') or m['title']
- same_title=[] if by_item else [r for r in pipeline.list_products() if r.get('productName')==title]  # an itemNumber hit already settles it
- matches=[{'productId':r['productId'],'itemNum':r.get('itemNum'),'by':'itemNumber'} for r in by_item]+[{'productId':r['productId'],'itemNum':r.get('itemNum'),'by':'title'} for r in same_title if r['productId'] not in {x['productId'] for x in by_item}]
- evidence={'checkedAt':time.strftime('%Y-%m-%dT%H:%M:%S'),'itemNumber':item,'title':title,'matches':matches,'previousStatus':state.get('status'),'previousReason':state.get('reason'),'userReason':str(reason)[:400]}
- atomic_json(root/'.publish'/'no-product-evidence.json',evidence)
- if matches:raise ReconcileRequired('A matching remote product exists ('+str(matches[0]['productId'])+'); adopt it with reconcile instead of re-submitting')
- atomic_json(state_path,{'status':'REJECTED_CONFIRMED','itemNumber':item,'confirmedAt':evidence['checkedAt'],'reason':evidence['userReason']});return evidence
+ """Only a bound, definitive rejection can be cleared. A list miss cannot disprove a timeout."""
+ root=Path(root);runtime=root/'.publish';state_path=root/'state.json'
+ if not str(reason or '').strip():raise ValueError('请记录原请求被拒原因')
+ with package_lock(root,'.publish.lock'):
+  m=read_manifest(root)
+  state=load(state_path,{}) or {}
+  if (not _refusal_bound(state,m['store']) or state!=load(runtime/'rejection.json')
+      or m.get('productId') or m.get('applyId') or (runtime/'publish-response.json').exists()):
+   raise ReconcileRequired('缺少本店原请求明确未受理的回执，商品列表未命中不解除待核状态')
+  verify_store(m['store'])
+  item=state['itemNumber']
+  title=(m.get('facts') or {}).get('title') or m['title']
+  matches=[{'productId':r['productId'],'itemNum':r.get('itemNum'),
+            'by':'itemNumber' if r.get('itemNum')==item else 'title'}
+           for r in pipeline.list_products(require_success=True)
+           if r.get('itemNum')==item or r.get('productName')==title]
+  evidence={'checkedAt':time.strftime('%Y-%m-%dT%H:%M:%S'),'itemNumber':item,'title':title,'matches':matches,
+            'previousStatus':'REJECTED','bodySha256':state['bodySha256'],'previousReason':state.get('reason'),
+            'userReason':str(reason)[:400]}
+  atomic_json(runtime/'no-product-evidence.json',evidence)
+  if matches:raise ReconcileRequired('存在同货号或同标题的候选商品，须先核对归属，禁止重提')
+  atomic_json(state_path,{'status':'REJECTED_CONFIRMED','itemNumber':item,'confirmedAt':evidence['checkedAt'],
+                          'rejectionSha256':sha(runtime/'rejection.json'),'evidenceSha256':sha(runtime/'no-product-evidence.json')})
+  return evidence
+
+
+def _original_ids(root,m):
+ state=load(root/'state.json',{}) or {}
+ if state.get('store') is not None and state['store']!=_store_key(m['store']):
+  raise ReconcileRequired('原请求与当前店铺不匹配')
+ if state.get('bodySha256'):
+  body=root/'.publish/publish-body.json'
+  if not body.is_file() or sha(body)!=state['bodySha256']:
+   raise ReconcileRequired('原发布请求缺失或已改变，禁止用其他请求的回执补录')
+ response=load(root/'.publish/publish-response.json')
+ data=_reply_data(response) if response is not None else {}
+ if state.get('status') in ('UNKNOWN','REJECTED','REJECTED_CONFIRMED') and data:
+  raise ReconcileRequired('原提交状态与本地回执冲突，保留原件待核')
+ def unique(key):
+  values={_id(r[key]) for r in (m,state,data) if r.get(key) is not None}
+  if len(values)>1:raise ReconcileRequired('原提交回执与本地商品或申请编号冲突')
+  return next(iter(values),None)
+ return unique('productId'),unique('applyId')
+
 
 def reconcile_package(root):
- root=Path(root);m=read_manifest(root);verify_store(m['store']);state=load(root/'state.json',{}) or {};prepared=load(root/'.publish/prepared.json',{}) or {}
- pid=m.get('productId') or state.get('productId')
+ root=Path(root);m=read_manifest(root);verify_store(m['store'])
+ pid,aid=_original_ids(root,m)
+ if not pid and aid:
+  apply=_application(m['store'],None,aid)
+  pid=_id(apply['productInfo']['productId'])
  if not pid:
-  existing=pipeline.find_existing_product(state.get('itemNumber') or prepared.get('itemNumber') or '')
-  if not existing:raise ReconcileRequired('No matching remote product yet; still unknown, do not resubmit')
-  pid=int(existing['productId'])
- m['productId']=int(pid);m['status']='PUBLISHED_UNVERIFIED';atomic_json(root/'manifest.json',m);return verify_package(root)
+  raise ReconcileRequired('缺少原请求的商品或申请编号，同货号候选不能代替原回执，禁止重提')
+ if aid:m['applyId']=aid
+ m['productId']=int(pid);m['status']='PUBLISHED_UNVERIFIED';atomic_json(root/'manifest.json',m)
+ return verify_package(root)
 
 def verify_package(root,attempts=18,interval=10):
  root=Path(root);m=read_manifest(root)
  if not m.get('productId'):raise ValueError('No published product ID; use reconcile')
  verify_store(m['store']);listing=load(root/'listing.json');pid=int(m['productId']);began=time.monotonic();detail={};apply={}
+ _,aid=_original_ids(root,m)
  for n in range(attempts):
   try:
-   apply=cli.get('jdo-product-update','/rest/sp-product/v0/product-apply/{applyId}',{'applyId':str(pid),'scene':'pop'}).get('data') or {}
+   apply=_application(m['store'],pid,aid)
    if int((apply.get('applyInfo') or {}).get('draftComputeStatus') or 0)==3:
     m['status']='PRODUCT_APPLY_REJECTED';atomic_json(root/'manifest.json',m);raise ValueError('Platform rejected product application')
-   detail=cli.get('jdo-product-status','/rest/sp-product/v0/products/{productId}',{'productId':pid,'scene':'pop'}).get('data') or {}
+   detail=_reply_data(cli.get('jdo-product-status','/rest/sp-product/v0/products/{productId}',{'productId':pid,'scene':'pop'}))
+   product=detail.get('productInfo') or {}
+   if ((aid is not None or 'productId' in product) and str(product.get('productId'))!=str(pid)
+       or any(k in row and str(row[k])!=str(m['store'][k]) for row in (detail,product)
+              for k in ('shopId','venderId') if k in m['store'])):
+    raise ReconcileRequired('线上商品或店铺与原提交回执不一致')
    if detail.get('skuList') and int((apply.get('applyInfo') or {}).get('draftComputeStatus') or 0)!=1:break
   except cli.JdoError as e:
    if '未查询到商品信息' not in str(e):raise
