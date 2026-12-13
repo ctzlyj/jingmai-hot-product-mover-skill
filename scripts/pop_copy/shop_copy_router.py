@@ -74,6 +74,15 @@ def main(argv=None):
             result=titles.handle(args,ops)
         elif args.action=='history-census':
             result=history.run(args,ops)
+        elif args.action=='warehouse-snapshot':
+            try:
+                result=existing.warehouse_snapshot(args,ops)
+            except (ops.api.JdoError, ops.matrix.MatrixError, existing.SafetyError, OSError,
+                    KeyError, TypeError, AttributeError, ValueError) as error:
+                message = (str(error) if type(error) is ValueError else
+                           '本店身份、商品归属或库存服务回执待核，请重新核对原只读查询')
+                from .safety import redact
+                result={'ok': False, 'status': 'blocked', 'readOnly': True, 'message': redact(message)}
         elif args.action=='compare-existing':
             result=existing.run(args,ops)
         elif args.action=='recheck-candidates':
