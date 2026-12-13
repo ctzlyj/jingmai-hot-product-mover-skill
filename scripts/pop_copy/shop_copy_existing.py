@@ -1,4 +1,4 @@
-"""Read the two explicitly selected live products without acquiring or advancing a copy task."""
+"""Read selected live products or warehouse stock without advancing a copy task."""
 import csv
 from collections import Counter
 from datetime import datetime, timezone
@@ -18,6 +18,11 @@ from .target_image_baseline import compare_target_images
 
 
 def register(subs):
+    stock = subs.add_parser('warehouse-snapshot', help='只读核对本店指定 SKU 的分仓现存量')
+    stock.add_argument('--config', type=Path, action='append', required=True)
+    stock.add_argument('--profile', action='append', required=True)
+    stock.add_argument('--product-id', action='append', required=True, metavar='SPU')
+    stock.add_argument('--sku-id', action='append', required=True, metavar='SKU')
     parser = subs.add_parser('compare-existing', help='只读核对指定两店已有商品，导出按源规格排序的全部 SKU')
     for side in ('source', 'target'):
         parser.add_argument(f'--{side}-config', type=Path, required=True)
@@ -80,7 +85,12 @@ def _stock_result(rows, gap):
     return {**evidence, 'basis': 'location-rows-only' if (None, None) not in by_location else 'location-unreported'}
 
 
-def _read_stocks(api, product_id, sku_rows):
+def _check_owner(record, shop):
+    if any(key in record and str(record[key]) != str(shop[key]) for key in ('shopId', 'venderId')):
+        raise ValueError('分仓库存与本次核验的店铺身份不匹配')
+
+
+def _read_stocks(api, product_id, sku_rows, *, expected_shop=None):
     ids = list(sku_rows)
     observations = {}
     requests = []
@@ -92,16 +102,27 @@ def _read_stocks(api, product_id, sku_rows):
         try:
             reply = api.get('jdo-product-status', '/rest/sp-product/v0/sku-stocks',
                             {'skuIdList': [int(sid) for sid in chunk], 'venderScene': 1})
+            if expected_shop is not None:
+                if not isinstance(reply, dict) or reply.get('success') is not True or reply.get('errorList'):
+                    raise ValueError('库存服务没有返回明确成功的回执，请复核本店原查询')
+                _check_owner(reply, expected_shop)
             rows = reply.get('data')
             pagination = reply.get('paginationData')
             if not isinstance(rows, list):
                 rows, gap = [], 'unreadable-response'
             elif not _complete_stock_response(reply, len(rows)):
                 gap = 'partial-response'
+            elif expected_shop is not None:
+                for meta in (reply, pagination or {}):
+                    if (any(_stock_number(meta[k]) != 1 for k in ('pageNum', 'currentPage', 'totalPages') if k in meta)
+                            or ('totalItems' in meta and _stock_number(meta['totalItems']) != len(rows))):
+                        gap = 'partial-response'
             for item in rows:
                 if not isinstance(item, dict):
                     gap = 'unreadable-response'
                     continue
+                if expected_shop is not None:
+                    _check_owner(item, expected_shop)
                 sid = str(item.get('skuId'))
                 if sid not in by_sku or str(item.get('productId', product_id)) != product_id:
                     raise ValueError('库存服务回执包含本次商品或查询范围外的 SKU')
@@ -114,15 +135,50 @@ def _read_stocks(api, product_id, sku_rows):
     return observations, requests
 
 
-def _read_side(entry, config, profile, product_id, selected_sku):
+def _read_side(entry, config, profile, product_id, selected_sku, *, warehouse_only=False):
     shop = entry.verify(config, profile)
     detail = entry.read_owned_detail(int(product_id))
     rows = pairing.sku_rows(detail, product_id)
     if not all(_id(sid) for sid in rows) or selected_sku and selected_sku not in rows:
         raise ValueError('商品回读与本次选择的链接 SKU 不符，请重新定位商品')
-    stocks, requests = _read_stocks(entry.api, product_id, rows)
+    if warehouse_only:
+        if shop.get('profile') != profile.strip().lower() or not all(_id(shop.get(k)) for k in ('shopId', 'venderId')):
+            raise ValueError('请核实本店 Profile 与店铺身份')
+        for record in (detail, detail['productInfo'], rows[selected_sku]):
+            _check_owner(record, shop)
+        stocks, requests = _read_stocks(entry.api, product_id, [selected_sku], expected_shop=shop)
+    else:
+        stocks, requests = _read_stocks(entry.api, product_id, rows)
     entry.api.recheck_verified_jdo_store()
     return shop, detail, rows, stocks, requests
+
+
+def warehouse_snapshot(args, entry):
+    """Return only the requested SKU's complete, partitioned, nonnegative stock."""
+    if any(len(values) != 1 for values in (args.config, args.profile, args.product_id, args.sku_id)):
+        raise ValueError('请仅指定一个店铺配置、Profile、商品和 SKU')
+    sku = args.sku_id[0]
+    product = _selection(args.product_id, sku)
+    shop, _, _, stocks, _ = _read_side(entry, args.config[0], args.profile[0], product, sku,
+                                       warehouse_only=True)
+    evidence = stocks[sku]
+    if evidence['basis'] != 'location-rows-only':
+        raise ValueError('分仓现存量缺失、重复或不完整，请按本店 SKU 核对库存服务的完整分仓回执')
+    warehouses = []
+    seen = set()
+    for row in evidence['rows']:
+        warehouse = str(row.get('warehouseId'))
+        if not _id(warehouse) or row.get('storeId') is not None or warehouse in seen:
+            raise ValueError('请核实唯一非零仓号，门店库存与未分仓库存不能用作分仓现存量')
+        stock = _stock_number(row.get('stockNum'))
+        if stock is None or stock < 0:
+            raise ValueError('分仓现存量缺失、为负或不是整件数，请核对原仓库存后再试')
+        seen.add(warehouse)
+        warehouses.append({'warehouseId': warehouse, 'onHand': stock})
+    return {'ok': True, 'status': 'checked', 'readOnly': True, 'source': 'jdo-cli',
+            'shopId': str(shop['shopId']), 'venderId': str(shop['venderId']),
+            'productId': product, 'skuId': sku, 'asOf': datetime.now(timezone.utc).isoformat(),
+            'warehouses': warehouses}
 
 
 def _source_order(rows):
