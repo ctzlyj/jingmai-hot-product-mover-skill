@@ -114,6 +114,11 @@ def _read_stocks(api, product_id, sku_rows, *, expected_shop=None):
                 gap = 'partial-response'
             elif expected_shop is not None:
                 for meta in (reply, pagination or {}):
+                    if (meta.get('complete', True) is not True or meta.get('partial') or meta.get('truncated')
+                            or meta.get('ok', True) is not True or meta.get('success', True) is not True
+                            or meta.get('errorList')):
+                        gap = 'partial-response'
+                        break
                     if (any(_stock_number(meta[k]) != 1 for k in ('pageNum', 'currentPage', 'totalPages') if k in meta)
                             or ('totalItems' in meta and _stock_number(meta['totalItems']) != len(rows))):
                         gap = 'partial-response'
