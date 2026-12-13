@@ -283,6 +283,8 @@ def parse_response(text: str, *, method=None, url=None) -> dict[str, Any]:
         raise JdoError("jdo-cli 回执无法唯一解析，请先核对原请求。") from exc
     if not isinstance(payload, dict) or ("success" in payload and type(payload["success"]) is not bool):
         raise JdoError("jdo-cli 回执格式异常，结果待核。")
+    if header and not header[1].startswith("2"):
+        raise JdoError("接口传输状态异常，操作结果待回查。")
     if payload.get("success") is False:
         errors = payload.get("errorList") or []
         if isinstance(errors,dict):
@@ -307,7 +309,7 @@ def parse_response(text: str, *, method=None, url=None) -> dict[str, Any]:
         request_id=str(payload.get('requestId') or '')
         error.request_id=request_id if re.fullmatch('[a-fA-F0-9-]{6,64}',request_id) else None
         raise error
-    if ((header and not header[1].startswith("2")) or payload.get("errorList")
+    if (payload.get("errorList")
             or payload.get("partial") or payload.get("truncated") or payload.get("ok") is False
             or ("success" not in payload and "data" not in payload)):
         raise JdoError("接口返回错误或不完整结果，请回查原请求，不重复写入。")

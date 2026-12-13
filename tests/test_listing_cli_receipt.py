@@ -50,6 +50,9 @@ class ListingReceipt(unittest.TestCase):
         with self.assertRaises(self.cli.JdoError) as caught:
             self.invoke(b'{"success":false,"errorList":[{"code":"1234567"}]}',code=1)
         self.assertEqual(caught.exception.platform_codes,["1234567"])
+        with self.assertRaises(self.cli.JdoError) as unknown:
+            self.cli.parse_response('HTTP 502: {"success":false,"errorList":[{"code":"1234567"}]}')
+        self.assertFalse(getattr(unknown.exception,"no_partial_results",False))
 
 
 if __name__=="__main__":
