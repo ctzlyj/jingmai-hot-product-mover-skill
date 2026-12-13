@@ -247,14 +247,44 @@ def decode_process_output(value: bytes) -> str:
     return value.decode("utf-8", errors="replace")
 
 
+def _cli_result(completed, *, method=None, url=None):
+    """Keep the JSON channel separate from benign diagnostics on Windows."""
+    def text(raw):
+        return raw if isinstance(raw, str) else decode_process_output(raw)
+    out, err = text(completed.stdout), text(completed.stderr)
+    if out.strip() and err.strip() and any(
+            line.lstrip().startswith(("{", "[{", "HTTP ")) for line in err.splitlines()):
+        raise JdoError("出现多份接口回执，保留原请求待核。")
+    parsed = parse_response(out if out.strip() else err, method=method, url=url)
+    if completed.returncode or not out.strip():
+        raise JdoError("进程结果与接口回执不一致，请先回查原请求。")
+    return parsed
+
+
+def _single_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("重复字段")
+    return obj
+
+
+def _bad_number(value):
+    raise ValueError("非有限值")
+
+
 def parse_response(text: str, *, method=None, url=None) -> dict[str, Any]:
-    cleaned = text.strip()
-    if cleaned.startswith("HTTP ") and ":" in cleaned:
-        cleaned = cleaned.split(":", 1)[1].strip()
+    cleaned = text.strip().lstrip("\ufeff")
+    header = re.match(r"^HTTP (\d{3})[^:\r\n]*:\s*", cleaned)
+    if header:
+        cleaned = cleaned[header.end():]
     try:
-        payload = json.loads(cleaned)
-    except json.JSONDecodeError as exc:
-        raise JdoError(f"jdo-cli 返回非 JSON 内容：{cleaned[:300]}") from exc
+        payload = json.loads(cleaned, object_pairs_hook=_single_object, parse_constant=_bad_number)
+    except (ValueError, RecursionError) as exc:
+        raise JdoError("jdo-cli 回执无法唯一解析，请先核对原请求。") from exc
+    if not isinstance(payload, dict) or ("success" in payload and type(payload["success"]) is not bool):
+        raise JdoError("jdo-cli 回执格式异常，结果待核。")
+    if header and not header[1].startswith("2"):
+        raise JdoError("接口传输状态异常，操作结果待回查。")
     if payload.get("success") is False:
         errors = payload.get("errorList") or []
         if isinstance(errors,dict):
@@ -279,6 +309,10 @@ def parse_response(text: str, *, method=None, url=None) -> dict[str, Any]:
         request_id=str(payload.get('requestId') or '')
         error.request_id=request_id if re.fullmatch('[a-fA-F0-9-]{6,64}',request_id) else None
         raise error
+    if (payload.get("errorList")
+            or payload.get("partial") or payload.get("truncated") or payload.get("ok") is False
+            or ("success" not in payload and "data" not in payload)):
+        raise JdoError("接口返回错误或不完整结果，请回查原请求，不重复写入。")
     return payload
 
 
@@ -301,13 +335,7 @@ def run_jdo(arguments: list[str]) -> dict[str, Any]:
         capture_output=True,
         check=False,
     )
-    output = "\n".join(
-        part for part in (
-            decode_process_output(completed.stdout),
-            decode_process_output(completed.stderr),
-        ) if part
-    )
-    return parse_response(output)
+    return _cli_result(completed)
 
 
 def ensure_jdo_runtime() -> Path:
@@ -340,8 +368,7 @@ def _invoke_with_official_cli(
     environment = os.environ.copy()
     environment["JDO_ENV"] = "prod"
     completed = subprocess.run([str(executable), *arguments], cwd=ROOT, env=environment, capture_output=True, check=False)
-    output = "\n".join(part for part in (decode_process_output(completed.stdout), decode_process_output(completed.stderr)) if part)
-    return parse_response(output, method=method, url=url)
+    return _cli_result(completed, method=method.upper(), url=url)
 
 
 def run_jdo_large(
@@ -409,8 +436,7 @@ def run_jdo_large(
         )
     finally:
         request_path.unlink(missing_ok=True)
-    output = "\n".join(part for part in (completed.stdout, completed.stderr) if part)
-    return parse_response(output, method=method, url=url)
+    return _cli_result(completed, method=method.upper(), url=url)
 
 
 def get(skill: str, url: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1381,14 +1407,21 @@ def upload(zone_id: str, category_id: int, path: Path) -> dict[str, Any]:
     body_path.parent.mkdir(parents=True, exist_ok=True)
     body_path.write_text(json.dumps(body, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     try:
-        return run_jdo_large(
+        reply = run_jdo_large(
             url="/rest/sp-product/v0/media-zones/{zoneId}/images",
             method="POST",
             body_path=body_path,
             params={"zoneId": zone_id},
             skill_id="jdo-product-material",
             yes=True,
-        ).get("data") or {}
+        )
+        data = reply.get("data") if isinstance(reply, dict) else None
+        for part in (reply, data):
+            if (not isinstance(part, dict) or part.get("success", True) is not True
+                    or part.get("ok", True) is not True or part.get("complete", True) is not True
+                    or part.get("errorList") or part.get("partial") or part.get("truncated")):
+                raise JdoError("图片上传回执不完整，先回查原上传记录。")
+        return data
     finally:
         body_path.unlink(missing_ok=True)
 

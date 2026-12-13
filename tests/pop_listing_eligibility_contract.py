@@ -37,7 +37,7 @@ def fake_official():
         parents = params["categoryIdList"]
         assert isinstance(parents,list) and all(type(i) is int for i in parents), params
         if case != "parent-only":
-            assert params["sceneType"] == 3 and parents == [0], params
+            assert (params["sceneType"],parents) in [(3,[0]),(1,[41]),(1,[41,42])], params
         rows = [category(10,0,1,"通讯"), category(20,10,2,"移动设备"), category(30,20,3,"手机配件",True)]
         if case not in ("phone-only","specified-leaf-not-authorized"):
             rows += [category(11,0,1,"家庭用品"), category(21,11,2,"清洁用品"), category(31,21,3,"纸制品"),
@@ -47,6 +47,10 @@ def fake_official():
         elif case == "parent-only":
             assert params["sceneType"] in (2,3) and all(i in (0,11,21,31) for i in parents), params
             rows = [r for r in rows if r["categoryId"] in (11,21,31,41) and r["parentCategoryId"] in parents]
+        if params["sceneType"] == 1:
+            if case == "batch":
+                rows.append(category(42,31,4,"便携抽纸",True))
+            rows = [r for r in rows if r['categoryId'] in parents]
         response["data"] = rows
         if case == "category-error":
             response = {"success":False,"errorList":[{"errorCode":"503","message":"fixture unavailable"}]}
@@ -60,7 +64,7 @@ def fake_official():
         assert int(params.get("pageSize",20)) <= 20, params
         target = {"brandId":766, "brandName":"合成牌", "brandZhName":"合成牌"}
         rows = []
-        if case in ("authorized","parent-only","last-page-failed") or (case == "optional-only" and query == 2):
+        if case in ("authorized","parent-only","last-page-failed","batch") or (case == "optional-only" and query == 2):
             # Distinct near matches keep the exact requested brand on page two.
             rows = [{"brandId":660+i, "brandName":"合成牌"+str(i)} for i in range(20)] + [target]
         elif case.startswith("brandless-") and query == 2:
@@ -147,8 +151,14 @@ def run(root, prefix=None):
             if case == "same-name":
                 paths = {tuple(step["categoryId"] for step in leaf["path"]) for leaf in category_receipt["category"]["candidates"]}
                 assert paths == {(11,21,31,41),(11,22,32,42)}, category_receipt
-        specific, brands = check("specified-leaf-not-authorized","no-matching-authorized-leaf","--category-id","41")
-        assert not brands and specific["handoff"]["kind"] == "category-access", specific
+        specific, brands = check("specified-leaf-not-authorized","category-unverified","--category-id","41")
+        assert not brands and specific["handoff"]["kind"] == "lookup-retry", specific
+        batch=state/'batch.json'
+        batch.write_text(json.dumps(dict(shopId="81",venderId="181",rows=[
+            dict(categoryId=cid,brandName="合成牌") for cid in [41,42,41,42]])),encoding='utf-8')
+        group,calls=check("batch","batch-checked","--batch-json",str(batch))
+        assert group["shopRechecked"] and len(group["results"]) == 4 and len(calls) == 2, group
+        assert group["lookupRequests"] == {"categoryChecks":1,"authorizedBrandPages":2}, group
         timeout, brands = check("category-timeout","category-unverified","--term","抽纸","--brand","合成牌",
                                 "--timeout-seconds","2.5")
         assert not brands and timeout.get("reason") == "read-timeout", timeout

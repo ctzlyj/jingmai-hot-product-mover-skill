@@ -66,6 +66,10 @@ class WarehouseSnapshotTests(unittest.TestCase):
                         {"paginationData": {"totalItems": 3}}, {"success": False}, {"totalItems": 3},
                         {"paginationData": {"totalItems": 2, "pageNum": 1, "currentPage": 2}},
                         {"paginationData": {"totalItems": 2, "totalPages": 2}},
+                        {"complete": False}, {"partial": True}, {"truncated": True},
+                        {"paginationData": {"totalItems": 2, "partial": True}},
+                        {"paginationData": {"totalItems": 2, "complete": False}},
+                        {"paginationData": {"totalItems": 2, "truncated": True}},
                         {"errorList": [{"code": "incomplete"}]}):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 self.api.get.return_value = dict(self.reply, **changes)

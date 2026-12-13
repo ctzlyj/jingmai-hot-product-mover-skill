@@ -38,9 +38,25 @@ class _Reads:
         self.max_reads = max_reads
         self.deadline = time.monotonic() + seconds
         self.stage = None
+        self.exact = {}
+        self.batch_cache = None
 
     def read(self, path, params, operation):
         self.stage = operation
+        if self.batch_cache is None:
+            return self._fetch(path, params, operation)
+        key = (path, json.dumps(params, sort_keys=True))
+        if key not in self.batch_cache:
+            try:
+                self.batch_cache[key] = self._fetch(path, params, operation)
+            except EvidenceError as exc:
+                self.batch_cache[key] = exc
+        value = self.batch_cache[key]
+        if isinstance(value, EvidenceError):
+            raise EvidenceError(str(value), codes=value.codes)
+        return value
+
+    def _fetch(self, path, params, operation):
         if sum(self.counts.values()) >= self.max_reads or time.monotonic() >= self.deadline:
             raise EvidenceError("本次只读查询预算已用完。可沿原商品按已知类目编号或品牌名缩小范围继续查。")
         self.counts[operation] = self.counts.get(operation, 0) + 1
@@ -48,7 +64,7 @@ class _Reads:
             reply = self.get(SKILL, path, params)
         except (OSError, RuntimeError, ValueError) as exc:
             raise EvidenceError("京麦只读调用未取得可核验回执。", codes=getattr(exc, "platform_codes", ())) from exc
-        if not isinstance(reply, dict) or reply.get("success") is not True or reply.get("errorList"):
+        if not isinstance(reply, dict) or reply.get("success") is not True or reply.get("errorList") or reply.get("ok") is False:
             errors = reply.get("errorList") if isinstance(reply, dict) else None
             codes = [r.get("code", r.get("errorCode")) for r in errors if isinstance(r, dict)] if isinstance(errors, list) else []
             raise EvidenceError("京麦未返回成功的业务回执。", codes=codes)
@@ -65,23 +81,31 @@ def _rows(reply):
 
 
 def _tree_rows(reads, category_id, scene):
-    operation = "categories" if scene == 3 else "categoryChildren"
-    reply = reads.read(CATEGORIES, {"sceneType":scene, "categoryIdList":[category_id]}, operation)
+    operation = {1:"categoryChecks", 2:"categoryChildren", 3:"categories"}[scene]
+    ids = category_id if isinstance(category_id, list) else [category_id]
+    reply = reads.read(CATEGORIES, {"sceneType":scene, "categoryIdList":ids}, operation)
     rows = reply.get("data")
-    if not isinstance(rows, list) or any(reply.get(k) for k in ("partial", "truncated", "hasMore", "hasNextPage")):
+    if not isinstance(rows, list):
         raise EvidenceError("经营类目树尚未取全。")
     meta = reply.get("paginationData")
     if meta is not None and (not isinstance(meta, dict) or
-            _number(meta.get("totalItems"), zero=True) != len(rows) or meta.get("hasNextPage")):
+            _number(meta.get("totalItems"), zero=True) != len(rows)):
         raise EvidenceError("经营类目树尚未取全。")
+    for part in (reply, meta or {}):
+        if (any(part.get(k) for k in ("partial","truncated","hasMore","hasNext","hasNextPage"))
+                or part.get("complete", True) is not True
+                or any(_number(part[k]) != 1 for k in ("pageNum","currentPage","page") if k in part)
+                or ("totalPages" in part and _number(part["totalPages"], zero=True) > 1)
+                or ("totalItems" in part and _number(part["totalItems"], zero=True) != len(rows))):
+            raise EvidenceError("经营类目树尚未取全。")
     return rows
 
 
 def _category_nodes(rows):
     index = {}
-    stack = [(row, None) for row in reversed(rows)]
+    stack = [(row, None, False) for row in reversed(rows)]
     while stack:
-        row, parent = stack.pop()
+        row, parent, nested = stack.pop()
         if not isinstance(row, dict):
             raise EvidenceError("经营类目行未提供节点资料。")
         cid = _number(row.get("categoryId"))
@@ -92,14 +116,20 @@ def _category_nodes(rows):
                 "leafFlag":row["leafFlag"], "selectableFlag":row.get("selectableFlag") is True}
         if row.get("parentCategoryId") is not None:
             item["parentCategoryId"] = _number(row["parentCategoryId"], zero=True)
+        # The native subtree can use 0 for an omitted parent below level two.
+        # Only an explicit nesting edge with consecutive levels can restore it.
+        if parent and nested and not item.get("parentCategoryId"):
+            item["parentCategoryId"] = parent["categoryId"]
         if parent and (item.get("parentCategoryId") != parent["categoryId"] or
                        item["categoryLevel"] != parent["categoryLevel"] + 1):
             raise EvidenceError("下级类目与返回的父级关系不符。")
-        if "children" in row:
-            children = row["children"]
+        if "children" in row and "subCategories" in row and row["subCategories"] is not None and row["children"] != row["subCategories"]:
+            raise EvidenceError("同一类目的两份子节点记录不一致。")
+        if "children" in row or row.get("subCategories") is not None:
+            children = row.get("children", row.get("subCategories"))
             if not isinstance(children, list) or item["leafFlag"] and children:
                 raise EvidenceError("类目树的子节点格式不完整。")
-            stack.extend((child, item) for child in reversed(children))
+            stack.extend((child, item, "children" not in row) for child in reversed(children))
         index[cid] = item
     for item in index.values():
         parent = index.get(item.get("parentCategoryId"))
@@ -113,6 +143,17 @@ def _category_rows(reads, category_id=0):
 
 
 def _tree(reads, wanted_id):
+    if wanted_id is not None:
+        reads.stage = "categoryChecks"
+        if wanted_id not in reads.exact:
+            index = _category_nodes(_tree_rows(reads, wanted_id, 1))
+        else:
+            index = reads.exact[wanted_id]
+            if isinstance(index, EvidenceError):
+                raise EvidenceError(str(index), codes=index.codes)
+        if wanted_id not in index:
+            raise EvidenceError("按实际类目编号核验未返回该节点，不能认定未授权。")
+        return index
     index = _category_rows(reads)
     expanded = set()
     while True:
@@ -165,6 +206,14 @@ def _with_path(node, index):
 
 
 def _select_category(index, terms, category_id):
+    if category_id is not None and category_id in index:
+        node = index[category_id]
+        if node["leafFlag"] and not node["selectableFlag"]:
+            return {"status":"category-not-selectable", "selected":None, "complete":True,
+                    "authorizedLeafCount":0, "candidateCount":0, "candidates":[], "moreCandidates":False}
+        if not node["leafFlag"]:
+            return {"status":"category-not-leaf", "selected":None, "complete":False,
+                    "authorizedLeafCount":0, "candidateCount":0, "candidates":[], "moreCandidates":False}
     leaves = [_with_path(r,index) for r in index.values() if r["leafFlag"] and r["selectableFlag"]]
     keywords = {_name(term) for term in terms if _name(term)}
     selected = None
@@ -191,7 +240,7 @@ def _third(reads, index, leaf):
             return parent
         ancestor = index.get(parent)
         if not ancestor:
-            ancestor = _category_rows(reads, parent).get(parent)
+            ancestor = _tree(reads, parent).get(parent)
         if not ancestor or ancestor["categoryLevel"] != node["categoryLevel"] - 1:
             raise EvidenceError("缺少可核验的父级关系，尚未定位查品牌所需的三级类目。")
         node = ancestor
@@ -203,7 +252,7 @@ def _third(reads, index, leaf):
 def _brand_rows(reads, third, query_type, name=None, wanted_id=None):
     public_fields = ("brandName", "brandZhName", "brandEnName", "authStatus")
     items, ids = [], set()
-    total = None
+    total = pages = None
     page = 1
     while page <= 1000:
         params = {"categoryId":third, "queryType":query_type, "page":page, "pageSize":PAGE_SIZE}
@@ -220,6 +269,16 @@ def _brand_rows(reads, third, query_type, name=None, wanted_id=None):
                 any(_number(meta[k]) != page for k in ("page", "currentPage", "pageNum") if k in meta)):
             raise EvidenceError("品牌分页的总数或页码发生变化。")
         total = current
+        for part in (meta, reply):
+            if (part.get("partial") or part.get("truncated") or part.get("complete", True) is not True
+                    or any(_number(part[k]) != page for k in ("page", "currentPage", "pageNum") if k in part)
+                    or "totalItems" in part and _number(part["totalItems"],zero=True) != total):
+                raise EvidenceError("品牌分页不完整或分页信息冲突。")
+            if "totalPages" in part:
+                count = _number(part["totalPages"],zero=True)
+                if pages is not None and pages != count:
+                    raise EvidenceError("品牌分页的总页数发生变化。")
+                pages = count
         for row in rows:
             bid = -1 if str(row.get("brandId")) == "-1" else _number(row.get("brandId"))
             if any(k in row and row[k] is not None and not isinstance(row[k], str)
@@ -231,7 +290,10 @@ def _brand_rows(reads, third, query_type, name=None, wanted_id=None):
                 raise EvidenceError("品牌分页出现重复编号或授权状态冲突。")
             ids.add(bid)
             items.append({"brandId":bid, **{k:row[k] for k in public_fields if k in row}})
-        if len(ids) > total or ("hasNextPage" in meta and meta["hasNextPage"] is not (len(ids) < total)):
+        if (len(ids) > total or pages is not None and (page > max(1,pages) or (not pages and total)
+                or (page < pages) != (len(ids) < total))
+                or any(part[key] is not (len(ids) < total) for part in (reply, meta)
+                                    for key in ("hasMore", "hasNext", "hasNextPage") if key in part)):
             raise EvidenceError("品牌回执行数与官方总数不符。")
         if len(ids) == total or wanted_id is not None and wanted_id in ids:
             return items
@@ -295,6 +357,8 @@ def _brand(reads, third, name, bid):
 
 def _handoff(status, shop, scope, application_id):
     routes = {
+        "category-not-leaf":("select-category","当前编号不是末级，请用商品事实核准实际末级类目。"),
+        "category-not-selectable":("category-scope-check","本店该末级当前不可选，请先查具体原因，不直接认定缺授权。"),
         "category-unverified":("lookup-retry","核对原店铺和官方查询回执，仅在范围可核实时判断经营资格。"),
         "category-candidates":("select-category","按商品用途、材质、规格或来源链接核实候选末级，再用其编号继续。"),
         "no-matching-authorized-leaf":("category-access" if scope["categoryId"] else "category-scope-check",
@@ -318,10 +382,11 @@ def _handoff(status, shop, scope, application_id):
 
 
 def evaluate(get, shop, *, terms=(), category_id=None, brand_name=None, brand_id=None, application_id=None,
-             max_reads=256, time_budget_seconds=90):
+             max_reads=256, time_budget_seconds=90, _reads=None):
     """Evaluate a verified shop; a positive result covers category/brand only, never publication approval."""
     started = time.monotonic()
-    reads = _Reads(get, max_reads, time_budget_seconds)
+    reads = _reads or _Reads(get, max_reads, time_budget_seconds)
+    before = reads.counts.copy()
     terms = list(dict.fromkeys(str(t).strip() for t in terms if str(t).strip()))
     cid = _number(category_id) if category_id is not None else None
     bid = -1 if str(brand_id) == "-1" else _number(brand_id) if brand_id is not None else None
@@ -352,8 +417,45 @@ def evaluate(get, shop, *, terms=(), category_id=None, brand_name=None, brand_id
         status = "category-brand-verified" if brand["status"] in ("authorized-brand","brandless-option-verified") else brand["status"]
     recheck = {**scope, "categoryId":leaf["categoryId"] if leaf else cid, "brandId":(brand.get("selected") or {}).get("brandId",bid)}
     return {"status":status,"shop":identity,"scope":scope,"category":category,"brand":brand,
-            "handoff":_handoff(status, identity, recheck, application_id), "lookupRequests":reads.counts,
+            "handoff":_handoff(status, identity, recheck, application_id),
+            "lookupRequests":{k:v-before.get(k,0) for k,v in reads.counts.items() if v>before.get(k,0)},
             "elapsedMs":round((time.monotonic()-started)*1000), "platformWrites":0}
+
+
+def evaluate_batch(get, shop, payload, *, max_reads=256, time_budget_seconds=90):
+    """One verified shop and one read budget. Never reuse evidence across invocations."""
+    ids = ("shopId", "venderId")
+    if (not isinstance(payload, dict) or any(_number(payload.get(k)) != _number(shop.get(k)) for k in ids)
+            or not isinstance(payload.get("rows"), list) or not payload["rows"]):
+        raise ValueError("批量核验须有与实店相符的店铺、商家编号及非空 rows。")
+    requests = []
+    for row in payload["rows"]:
+        if (not isinstance(row,dict) or set(row)-{"categoryId","brandId","brandName","applicationId",*ids}
+                or any(k in row and _number(row[k]) != _number(shop[k]) for k in ids)):
+            raise ValueError("批量核验行含未知字段或其他店铺。")
+        cid = _number(row.get("categoryId"))
+        bid = row.get("brandId")
+        if bid is not None and str(bid) != "-1":
+            _number(bid)
+        if any(k in row and not _name(row[k]) for k in ("brandName","applicationId")):
+            raise ValueError("品牌名称与原申请编号须为非空文本。")
+        requests.append(dict(category_id=cid, brand_id=bid, brand_name=row.get("brandName"),
+                             application_id=row.get("applicationId")))
+    reads = _Reads(get, max_reads, time_budget_seconds)
+    reads.batch_cache = {}
+    unique = list(dict.fromkeys(r["category_id"] for r in requests))
+    for start in range(0, len(unique), PAGE_SIZE):
+        chunk = unique[start:start+PAGE_SIZE]
+        try:
+            index = _category_nodes(_tree_rows(reads, chunk, 1))
+        except EvidenceError as exc:
+            index = exc
+        for cid in chunk:
+            reads.exact[cid] = index
+    results = [evaluate(get, shop, _reads=reads, **request) for request in requests]
+    complete = all(r["status"] in ("category-brand-verified", "authorized-leaf") for r in results)
+    return {"status":"batch-checked" if complete else "batch-needs-evidence", "results":results,
+            "uniqueCategories":len(unique),"lookupRequests":reads.counts,"platformWrites":0}
 
 
 def authorized_reference(get, shop, *, category_id=None, terms=(), brand_category_id=None,

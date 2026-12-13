@@ -56,6 +56,7 @@ def register(subcommands):
     parser.add_argument('--profile', help='已授权的店铺 Profile')
     parser.add_argument('--term', action='append', default=[], help='商品事实或类目关键词，可重复')
     parser.add_argument('--category-id', type=int, help='已知的实际末级类目编号')
+    parser.add_argument('--batch-json',type=Path,help='同店明细，含 shopId、venderId 及 rows，每行提供 categoryId，可含 brandId、brandName、applicationId')
     parser.add_argument('--brand', help='商品实际品牌名称')
     parser.add_argument('--brand-id', type=int, help='商品实际品牌编号')
     parser.add_argument('--application-id', help='已有的原申请编号')
@@ -64,7 +65,17 @@ def register(subcommands):
 
 
 def check(args, cli, read_manifest, save):
-    from listing_eligibility import evaluate
+    from listing_eligibility import evaluate, evaluate_batch
+    batch = getattr(args, 'batch_json', None)
+    if batch is not None:
+        if args.term or any(x is not None for x in (args.category_id,args.brand,args.brand_id,args.application_id)):
+            raise ValueError('批量核验不能混用单项参数。')
+        def fields(pairs):
+            result = dict(pairs)
+            if len(result) != len(pairs):
+                raise ValueError('批量资格输入有重复字段，请核对原表。')
+            return result
+        payload=json.loads(batch.read_text(encoding='utf-8-sig'),object_pairs_hook=fields)
     if not args.package and not args.profile:
         raise ValueError('使用店铺配置时请指定已授权 Profile')
     if args.output and args.output.exists():
@@ -76,13 +87,18 @@ def check(args, cli, read_manifest, save):
                 shop = cli.verify_store_identity(original, args.profile or original['profile'])
             else:
                 shop = cli.verify_configured_store_identity(args.store_config, args.profile)
-            receipt = evaluate(cli.get, shop, terms=args.term, category_id=args.category_id,
-                               brand_name=args.brand, brand_id=args.brand_id, application_id=args.application_id,
-                               time_budget_seconds=args.timeout_seconds)
-            if receipt['status'] in ('category-unverified', 'brand-unverified') and time.monotonic() >= _deadline.get():
-                receipt.update(reason='read-timeout', shopRechecked=False)
+            if batch is None:
+                receipt = evaluate(cli.get, shop, terms=args.term, category_id=args.category_id,
+                                   brand_name=args.brand, brand_id=args.brand_id, application_id=args.application_id,
+                                   time_budget_seconds=remaining_seconds())
+            else:
+                receipt = evaluate_batch(cli.get, shop, payload, time_budget_seconds=remaining_seconds())
+            if time.monotonic() >= _deadline.get():
+                receipt = {'status':'category-unverified','reason':'read-timeout','shopRechecked':False,
+                           'platformWrites':0,'canPrepareLocalDraft':True}
             else:
                 cli.recheck_verified_jdo_store()
+                receipt["shopRechecked"]=True
         except (cli.JdoError, OSError) as exc:
             receipt = {'status':'shop-identity-unverified', 'reason':'read-timeout' if isinstance(exc,TimeoutError)
                        else 'shop-read-unverified', 'platformWrites':0, 'canPrepareLocalDraft':True}
