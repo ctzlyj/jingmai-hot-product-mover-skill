@@ -7,8 +7,13 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from pop_copy import shop_copy_existing as existing
+ROOT = Path(__file__).resolve().parents[1]
+if (ROOT / "heideng_merchant").is_dir():
+    sys.path.insert(0, str(ROOT))
+    from heideng_merchant import shop_copy_existing as existing
+else:
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from pop_copy import shop_copy_existing as existing
 
 
 class WarehouseSnapshotTests(unittest.TestCase):

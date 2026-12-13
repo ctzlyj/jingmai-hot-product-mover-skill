@@ -5,7 +5,9 @@ import unittest
 from copy import deepcopy
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+ROOT = Path(__file__).resolve().parents[1]
+LISTING = ROOT / "mature/listing" if (ROOT / "heideng_merchant").is_dir() else ROOT
+sys.path.insert(0, str(LISTING / "scripts"))
 from batch_listing_check import check_batch
 
 
