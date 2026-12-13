@@ -278,6 +278,18 @@ def _approved_stage(row, hold):
     return None
 
 
+def _compared(row):
+    """A submission or an application-only reply is not a full product readback."""
+    result = row.get('comparison') or {}
+    count = row.get('sourceSkuCount')
+    return (result.get('status') == 'compared-fields-match' and result.get('readbackView') == 'product'
+            and str(result.get('sourceProductId')) == str(row['sourceProductId'])
+            and row.get('targetProductId') is not None
+            and str(result.get('targetProductId')) == str(row['targetProductId'])
+            and type(count) is int and count > 0 and type(result.get('matchedSkuCount')) is int
+            and result['matchedSkuCount'] == count)
+
+
 def _report(root, batch, scope):
     from .owned_product_copy import _digest
     rows=[read_json(_record_path(root,pid),{'sourceProductId':pid,'status':'not-started'}) for pid in scope['sourceProductIds']]
@@ -325,7 +337,7 @@ def _report(root, batch, scope):
             'pendingAuditCount':audit_counts['pending'],'rejectedAuditCount':audit_counts['rejected'],
             'passedAuditCount':passed,'onlineEffectiveCount':stages['online-effective'],
             'unverifiedAuditCount':len(unique)-audit_counts['pending']-audit_counts['rejected']-passed,
-            'comparedProductsMatch':sum(r.get('status')=='compared-fields-match' for r in reports),
+            'comparedProductsMatch':sum(_compared(row) for row in mapped),
             'codeCoverage':code_counts,
             'phase':read_json(root/'phase.json',{}).get('phase'),'stop':read_json(root/'stop.json',{}),
             'hold':hold,'categoryHolds':read_json(root/'category-holds.json',{}),
@@ -793,6 +805,8 @@ def dispatch(args, api):
         return {**_report(root,args.batch,scope),'status':'batch-stopped','ok':False,'stopId':str(stopped)}
     report=_report(root,args.batch,scope)
     selected=[r for r in report['rows'] if r['sourceProductId'] in ids and not r['skippedByMerchant']]
-    remaining=any(r['status'] not in ('submitted','existing-target-for-comparison','local-draft-ready') for r in selected)
+    remaining=any(not (phase=='draft' and r['status']=='local-draft-ready')
+                  and not (r['status'] in ('submitted','existing-target-for-comparison') and _compared(r))
+                  for r in selected)
     status='batch-held' if report['hold'].get('active') else 'batch-needs-evidence' if remaining else 'batch-reviewed'
     return {**report,'status':status,'ok':status=='batch-reviewed'}

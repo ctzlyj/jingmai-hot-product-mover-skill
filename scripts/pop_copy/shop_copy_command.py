@@ -37,6 +37,39 @@ def verify(config, profile):
     return {k: str(store[k]) for k in ('profile', 'shopName', 'shopId', 'venderId')}
 
 
+def _inventory_page(response, source, page, count, expected, pages):
+    """Only include a page in a selectable inventory after checking its scope and boundaries."""
+    if not isinstance(response, dict) or response.get('success', True) is not True or response.get('errorList'):
+        raise ValueError('未取得成功的商品列表回执')
+    rows, meta = response.get('data'), response.get('paginationData')
+    if (not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows)
+            or not isinstance(meta, dict) or not re.fullmatch('[0-9]+', str(meta.get('totalItems')))):
+        raise ValueError('没有完整的商品列表与总数')
+    total = int(meta['totalItems'])
+    if any(k in item and str(item[k]) != source[k] for item in (response, *rows) for k in ('shopId', 'venderId')):
+        raise ValueError('商品列表中的店铺或商家编号与源店不一致')
+    if (expected is not None and total != expected) or count + len(rows) > total or (not rows and count < total):
+        raise ValueError('商品行数与原总数不符')
+    more = count + len(rows) < total
+    positions = [part[k] for part in (meta, response) for k in ('pageNum', 'currentPage', 'page') if k in part]
+    if (total and not positions) or any(str(value) != str(page) for value in positions):
+        raise ValueError('返回页码缺失或与请求不一致')
+    for part in (meta, response):
+        if (part.get('partial') or part.get('truncated') or part.get('complete', True) is not True
+                or any(k in part and part[k] is not more for k in ('hasNext', 'hasNextPage', 'hasMore'))):
+            raise ValueError('分页结束标志与商品行数冲突或列表不完整')
+        if 'totalItems' in part and str(part['totalItems']) != str(total):
+            raise ValueError('分页总数不一致')
+        if 'totalPages' in part:
+            value = str(part['totalPages'])
+            if not re.fullmatch('[0-9]+', value) or (pages is not None and pages != int(value)):
+                raise ValueError('返回总页数不完整或发生变化')
+            pages = int(value)
+    if pages is not None and not (not total and pages == 0) and (page > pages or (page < pages) != more):
+        raise ValueError('总页数与商品行数不一致')
+    return rows, total, pages
+
+
 def inventory(args):
     target = verify(args.target_config,args.target_profile)
     source = verify(args.source_config,args.source_profile)
@@ -45,33 +78,29 @@ def inventory(args):
     products, seen = [], set()
     reasons = []
     for status in sorted(set(args.status)):
-        expected = None
+        expected = pages = None
         count, page = 0, 1
         while True:
-            response = api.get('jdo-product-status','/rest/sp-product/v0/products',{
-                'scopeSet':['productId','productName','productStatus'],'productStatusList':str(status),
-                'page':page,'pageSize':20,'sortBy':'created','sortType':'asc'})
-            rows, meta = response.get('data'), response.get('paginationData') or {}
-            if not isinstance(rows,list) or not str(meta.get('totalItems','')).isdigit():
-                reasons.append(f'状态 {status} 第 {page} 页没有完整的列表与总数')
+            try:
+                response = api.get('jdo-product-status','/rest/sp-product/v0/products',{
+                    'scopeSet':['productId','productName','productStatus','productStatusNew'],'productStatusList':str(status),
+                    'page':page,'pageSize':20,'sortBy':'created','sortType':'asc'})
+                rows, expected, pages = _inventory_page(response, source, page, count, expected, pages)
+            except api.JdoError:
+                reasons.append(f'状态 {status} 第 {page} 页未取得商品列表，请重新只读盘点')
                 break
-            total = int(meta['totalItems'])
-            if (expected is not None and expected != total) or int(meta.get('pageNum',page)) != page:
-                reasons.append(f'状态 {status} 的列表在翻页期间发生变化')
+            except ValueError as exc:
+                reasons.append(f'状态 {status} 第 {page} 页{exc}')
                 break
-            expected = total
             ids = [str(r.get('productId') or '') for r in rows]
             if (any(not re.fullmatch('[1-9][0-9]*', pid) for pid in ids) or len(ids) != len(set(ids))
-                    or seen.intersection(ids) or any(str(r.get('productStatus'))!=str(status) for r in rows)):
+                    or seen.intersection(ids) or any(api.product_status_code(r) != status for r in rows)):
                 reasons.append(f'状态 {status} 第 {page} 页存在身份重复、缺失或状态不一致')
                 break
             products.extend({'productId':pid, 'title':r.get('productName'), 'status':status} for pid,r in zip(ids,rows))
             seen.update(ids)
             count += len(rows)
-            if count == total:
-                break
-            if not rows or count > total:
-                reasons.append(f'状态 {status} 的行数与官方总数不一致')
+            if count == expected:
                 break
             page += 1
     api.recheck_verified_jdo_store()
