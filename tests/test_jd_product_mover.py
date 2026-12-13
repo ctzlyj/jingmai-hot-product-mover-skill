@@ -88,6 +88,7 @@ class ProductMoverTests(unittest.TestCase):
             executable = Path(temp_dir) / "jdo-cli.exe"
             executable.write_bytes(b"")
             completed = type("Completed", (), {
+                "returncode": 0,
                 "stdout": b'{"success":true}',
                 "stderr": b"",
             })()
@@ -130,6 +131,7 @@ class ProductMoverTests(unittest.TestCase):
             # a body over the Windows command-line limit: only these go through the bridge (small ones use the official CLI)
             body_path.write_text(json.dumps({"k": "x" * 40000}), encoding="utf-8")
             completed = type("Completed", (), {
+                "returncode": 0,
                 "stdout": '{"success":true}',
                 "stderr": "",
             })()
