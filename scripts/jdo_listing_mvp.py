@@ -1415,10 +1415,13 @@ def upload(zone_id: str, category_id: int, path: Path) -> dict[str, Any]:
             skill_id="jdo-product-material",
             yes=True,
         )
-        if (not isinstance(reply, dict) or reply.get("success", True) is not True
-                or reply.get("errorList") or reply.get("partial") or reply.get("truncated")):
-            raise JdoError("图片上传回执不完整，先回查原上传记录。")
-        return reply.get("data") or {}
+        data = reply.get("data") if isinstance(reply, dict) else None
+        for part in (reply, data):
+            if (not isinstance(part, dict) or part.get("success", True) is not True
+                    or part.get("ok", True) is not True or part.get("complete", True) is not True
+                    or part.get("errorList") or part.get("partial") or part.get("truncated")):
+                raise JdoError("图片上传回执不完整，先回查原上传记录。")
+        return data
     finally:
         body_path.unlink(missing_ok=True)
 
